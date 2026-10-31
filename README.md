@@ -26,15 +26,21 @@ any of them yourself.
 - **Discord-friendly.** Right-click a finished file → *Copy output file*, then paste it into Discord.
 - **CLI** for scripts and batch jobs.
 
-## Requirements
+## Download
 
-- Windows 10/11 (should also run on Linux/macOS, but only tested on Windows)
-- Python 3.10+
-- [FFmpeg](https://ffmpeg.org/download.html) (`ffmpeg` and `ffprobe` on your PATH), e.g. `winget install Gyan.FFmpeg`
-- An NVIDIA GPU for the fast path (RTX recommended; AV1 encoding needs RTX 40-series).
-  Intel QuickSync, AMD AMF and CPU encoders (x264 / x265 / SVT-AV1) work too, just slower.
+Get **`VideoCompressor-Setup-x.x.x.exe`** from the [latest release](https://github.com/Kanibal02/video-compressor/releases/latest)
+and run it. You don't need Python or FFmpeg (FFmpeg is included), and installing doesn't need admin rights.
+The installer can also add the app to the right-click **Send to** menu.
 
-## Install
+The installer isn't code-signed, so Windows SmartScreen may warn about it: click *More info → Run anyway*.
+
+**System requirements:** 64-bit Windows 10/11. An NVIDIA GPU gives the best speed (AV1 encoding needs an
+RTX 40-series or newer). Without a compatible GPU, the app uses CPU encoders, which are much slower.
+
+## Run from source
+
+Requires Python 3.10+ and [FFmpeg](https://ffmpeg.org/download.html) on your PATH
+(e.g. `winget install Gyan.FFmpeg`).
 
 ```bash
 git clone https://github.com/Kanibal02/video-compressor.git
@@ -123,5 +129,15 @@ vidcomp/engine.py       probing, analysis, planning, ffmpeg command building, en
 vidcomp/gui.py          PySide6 desktop app
 compress.py             command-line interface
 Video Compressor.pyw    double-click launcher for the GUI
-install_sendto.py       adds the Send to / Start menu shortcuts
+install_sendto.py       adds the Send to / Start menu shortcuts (when running from source)
+packaging/              builds the Windows installer
 ```
+
+To build the installer yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
+`python packaging/build.py`. The result is in `dist/`.
+
+## Third-party software
+
+The installer bundles [FFmpeg](https://ffmpeg.org/) (GPL v3), run as a separate program. Its license, exact
+version and source links are in the `ffmpeg` folder of the installed app. The interface uses
+[Qt for Python / PySide6](https://www.qt.io/qt-for-python) (LGPL v3).

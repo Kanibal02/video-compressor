@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,8 +34,18 @@ from dataclasses import dataclass, field, fields, asdict
 from fractions import Fraction
 from typing import Callable
 
-FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
-FFPROBE = shutil.which("ffprobe") or "ffprobe"
+
+def _find_tool(name: str) -> str:
+    """The packaged app ships its own ffmpeg next to the exe; otherwise use PATH."""
+    if getattr(sys, "frozen", False):
+        bundled = os.path.join(os.path.dirname(sys.executable), "ffmpeg", name + ".exe")
+        if os.path.exists(bundled):
+            return bundled
+    return shutil.which(name) or name
+
+
+FFMPEG = _find_tool("ffmpeg")
+FFPROBE = _find_tool("ffprobe")
 
 _WIN = os.name == "nt"
 _CREATE_NO_WINDOW = 0x08000000
@@ -103,7 +114,7 @@ _available_cache: list[EncoderSpec] | None = None
 
 
 def ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+    return shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None
 
 
 def available_encoders(refresh: bool = False) -> list[EncoderSpec]:
@@ -1091,6 +1102,16 @@ def encode(info: MediaInfo, plan: Plan, s: Settings, out_path: str, trim=(None, 
                 except EncodeError:
                     if gpu:  # NVDEC can't handle this file - redo on CPU decode
                         gpu, gpu_fallback = False, True
+                        continue
+                    if enc.family == "nvenc" and (s.temporal_aq or s.spatial_aq or s.lookahead
+                                                  or s.multipass != "disabled"):
+                        # Older GPUs reject some NVENC features (e.g. temporal AQ on HEVC).
+                        # Turn them off, one step at a time, rather than failing the file.
+                        s = Settings.from_dict(s.to_dict())
+                        if s.temporal_aq:
+                            s.temporal_aq = False
+                        else:
+                            s.spatial_aq, s.lookahead, s.multipass = False, 0, "disabled"
                         continue
                     raise
             size = os.path.getsize(tmp_out)

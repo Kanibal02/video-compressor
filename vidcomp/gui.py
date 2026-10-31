@@ -23,10 +23,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
                                QVBoxLayout, QWidget)
 
+from . import __version__
 from . import engine as E
 
 APP_NAME = "Video Compressor"
-APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if getattr(sys, "frozen", False):  # installed app: its own folder may not be writable
+    APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
+else:
+    APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(APP_DIR, "settings.json")
 ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets").replace("\\", "/")
 
@@ -230,7 +234,7 @@ class TrimDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
         self.setWindowIcon(make_icon())
         self.resize(1400, 820)
         self.setAcceptDrops(True)
@@ -896,6 +900,7 @@ class MainWindow(QMainWindow):
         self.ui_state["splitter"] = self.splitter.sizes()
         data = {"version": 4, "settings": self.settings.to_dict(), "ui": self.ui_state, "calibration": E.calibration()}
         try:
+            os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
             tmp = CONFIG_PATH + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2)
