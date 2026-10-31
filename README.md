@@ -136,6 +136,10 @@ packaging/              builds the Windows installer
 To build the installer yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
 `python packaging/build.py`. The result is in `dist/`.
 
+## License
+
+[MIT](LICENSE). The bundled third-party software below keeps its own license.
+
 ## Third-party software
 
 The installer bundles [FFmpeg](https://ffmpeg.org/) (GPL v3), run as a separate program. Its license, exact

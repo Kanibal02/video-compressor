@@ -90,6 +90,7 @@ def main():
         os.path.join(ROOT, f"{APP}.pyw"))
 
     bundle_ffmpeg(os.path.join(DIST, APP, "ffmpeg"))
+    shutil.copy2(os.path.join(ROOT, "LICENSE"), os.path.join(DIST, APP, "LICENSE.txt"))
 
     ver = version()
     run(iscc, "/Qp", f"/DAppVersion={ver}", f"/DRootDir={ROOT}", os.path.join(ROOT, "packaging", "installer.iss"))
