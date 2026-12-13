@@ -6,27 +6,17 @@ These JSON files record what the original Python implementation (`vidcomp/engine
 (`commands.json`), output naming (`output_paths.json`), formatting/parsing helpers
 (`formatting.json`) and settings loading (`settings_load.json`).
 
-They were generated from the Python sources at tag v1.0.0 (commit abeee25) by
-`tools/gen_fixtures.py`, run as `PYTHONHASHSEED=0 python tools/gen_fixtures.py` from the repo root.
-The script only calls pure functions on hand-built `MediaInfo`/`Settings` values (no ffprobe, ffmpeg,
-GPU or settings file). It uses one fixed-seed RNG, so it is deterministic. Runs with
-PYTHONHASHSEED 0 to 7 gave byte-identical output.
+They were generated from the Python 1.0.0 engine, which was removed from the repository in 2.0.0
+and is in its git history at tag v1.0.0 (commit abeee25). The generator script only called pure
+functions on hand-built `MediaInfo`/`Settings` values (no ffprobe, ffmpeg, GPU or settings file)
+with one fixed-seed RNG, so its output was deterministic. That script was never committed and
+was deleted along with the Python version, so it is not in the repository, not even in its
+history. These files are a frozen record: do not regenerate or edit them by hand.
 
-The generator needs the Python sources. Those will be removed from the repo once the Rust port
-is verified, so after that these files are a frozen record. Do not regenerate or edit them by hand.
+`VIDCOMP_PARITY_FIXTURES=<folder>` points the parity tests at another fixture set with the same
+file names instead of this folder:
 
-## Differential fuzzing (optional, nothing is written here)
-
-`tools/gen_fixtures.py` can also produce throw-away fixture sets with other seeds, more cases and
-much wider inputs (arbitrary floats, odd sizes and frame rates, unrounded trims, format-spec name
-templates). Point it at a folder outside the repo and run the parity tests against that folder:
-
-    VIDCOMP_FIXTURE_WIDE=1 VIDCOMP_FIXTURE_SEED=3 VIDCOMP_FIXTURE_SCALE=10 \
-      VIDCOMP_FIXTURE_OUT=<tmp dir> PYTHONHASHSEED=0 python tools/gen_fixtures.py
-    VIDCOMP_PARITY_FIXTURES=<tmp dir> cargo test -p vidcomp-core --test parity
-
-The generator refuses fuzz options when the output folder is this one. With no options set it
-reproduces the committed files byte for byte.
+    VIDCOMP_PARITY_FIXTURES=<folder> cargo test -p vidcomp-core --test parity
 
 ## Deliberate deviations
 

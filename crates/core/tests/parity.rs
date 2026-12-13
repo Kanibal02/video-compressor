@@ -1,6 +1,7 @@
 //! Golden parity tests: the Rust engine against what the original Python engine returned for
-//! the same inputs. The fixtures in `tests/fixtures/` were produced by `tools/gen_fixtures.py`
-//! from `vidcomp/engine.py` (see the README there) and are a frozen record of its behaviour.
+//! the same inputs. The fixtures in `tests/fixtures/` were generated from the Python 1.0.0
+//! engine (git tag v1.0.0, commit abeee25; see the README there) and are a frozen record of
+//! its behaviour.
 //!
 //! Some behaviours were changed on purpose after the port. Instead of editing the frozen
 //! fixtures, the tests rewrite the Python-expected values by a documented rule and compare
@@ -32,8 +33,8 @@ const TOL: f64 = 1e-9;
 /// Mismatches are printed only up to this many per file, but all are counted.
 const MAX_PRINTED: usize = 200;
 
-/// `VIDCOMP_PARITY_FIXTURES` points the tests at a throw-away fixture set made by
-/// `tools/gen_fixtures.py` in fuzz mode (see its docstring); default: the committed fixtures.
+/// `VIDCOMP_PARITY_FIXTURES` points the tests at another fixture set with the same file names;
+/// default: the committed fixtures.
 fn load(name: &str) -> Value {
     let dir = std::env::var_os("VIDCOMP_PARITY_FIXTURES")
         .map(PathBuf::from)
