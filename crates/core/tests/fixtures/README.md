@@ -66,3 +66,11 @@ and compare everything else exactly.
 The size aiming itself (bitrate requested from the encoder, calibration, retries) lives in
 `encode` and is not covered by the fixtures: `make_plan` and the plan's nominal `video_kbps` are
 still compared exactly.
+
+Two later additions are not covered by the fixtures either, because the Python `MediaInfo` had
+no field for them and every fixture input leaves them false: `variable_fps` (2.0.0: a
+variable-rate source is encoded at a constant rate) and `gpu_rotatable` (2.0.1: a source whose
+display matrix is a plain 90/180/270-degree turn is decoded by NVDEC and turned with
+`transpose_cuda` instead of being decoded on the CPU). With them false the commands are exactly
+Python's, so the rotated fixture cases still check the CPU rotation path, which is unchanged.
+Both are tested by the unit tests in `crates/core/src/command.rs` and `probe.rs`.

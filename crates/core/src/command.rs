@@ -28,9 +28,42 @@ const X26X_PRESETS: [&str; 7] = [
 ];
 const SVTAV1_PRESETS: [&str; 7] = ["12", "10", "8", "7", "6", "5", "4"];
 
+/// The `transpose_cuda` direction that stands a rotated source upright on the GPU, the
+/// same turn ffmpeg's automatic rotation makes on the CPU; `None` when the source isn't
+/// rotated or its rotation is one only the CPU path handles (see
+/// [`MediaInfo::gpu_rotatable`]).
+///
+/// ffmpeg doesn't rotate GPU frames by itself: without this the output came out sideways
+/// (and squashed into the planned portrait size), which is why 2.0.0 decoded every rotated
+/// file on the CPU. On a phone's 4K HEVC that CPU decode was the whole bottleneck: about
+/// 150 s of encoding for an 80 s S24 Ultra clip against about 10 s with NVDEC (same file).
+pub(crate) fn gpu_transpose(info: &MediaInfo) -> Option<&'static str> {
+    if !info.gpu_rotatable {
+        return None;
+    }
+    // ffprobe states the counter-clockwise rotation; the picture is turned back by it.
+    match (-i64::from(info.rotation)).rem_euclid(360) {
+        90 => Some("clock"),
+        180 => Some("reversal"),
+        270 => Some("cclock"),
+        _ => None,
+    }
+}
+
+/// Whether a rotated source may be decoded by NVDEC and turned on the GPU. Not when its
+/// 10-bit frames would be cut to 8 bits there: measured on a rotated 10-bit clip,
+/// `scale_cuda`'s conversion came out 0.35 luma levels (of 255) darker on average than the
+/// CPU path's and 0.18 dB lower in PSNR at the same size (it looks like truncation where
+/// the CPU rounds), so such files keep the 2.0.0 CPU path.
+fn rotated_gpu_decode_ok(info: &MediaInfo, s: &Settings, enc: &EncoderSpec) -> bool {
+    gpu_transpose(info).is_some() && (info.bit_depth <= 8 || (s.ten_bit && enc.ten_bit))
+}
+
 /// Whether to decode on the GPU (NVDEC) for this source.
 pub(crate) fn use_gpu_decode(info: &MediaInfo, s: &Settings, enc: &EncoderSpec) -> bool {
-    if enc.family != Family::Nvenc || info.rotation % 360 != 0 {
+    if enc.family != Family::Nvenc
+        || (info.rotation % 360 != 0 && !rotated_gpu_decode_ok(info, s, enc))
+    {
         return false;
     }
     if info.hdr && s.tonemap_hdr {
@@ -89,6 +122,10 @@ fn video_filters(
     }
 
     if gpu_decode {
+        // Turned upright first, so the plan's (display) size applies as it is.
+        if let Some(dir) = gpu_transpose(info) {
+            chain.push(format!("transpose_cuda=dir={dir}"));
+        }
         let algo = cuda_interp_algo(s.scaler);
         let size = if scaling {
             format!("{}:{}:", plan.width, plan.height)
@@ -464,6 +501,12 @@ pub fn build_commands(
     if end < info.duration - 0.01 {
         push(&mut inp, &["-t", &fmt_fixed(end - start, 3)]);
     }
+    if gpu_decode && gpu_transpose(info).is_some() {
+        // The filter chain turns the frames itself. Clearing the source's rotation makes
+        // sure none of it reaches the output, where a player would turn the upright
+        // picture a second time (ffmpeg copies it there when its own rotation is off).
+        push(&mut inp, &["-display_rotation:v:0", "0"]);
+    }
     push(&mut inp, &["-i", &info.path]);
 
     let vf = video_filters(info, plan, &s, enc, gpu_decode);
@@ -564,6 +607,7 @@ mod tests {
             pix_fmt: "yuv420p".into(),
             bit_depth: 8,
             rotation: 0,
+            gpu_rotatable: false,
             hdr: false,
             color_trc: String::new(),
             color_primaries: String::new(),
@@ -847,6 +891,166 @@ mod tests {
             ..variable
         };
         assert!(vf_of(&hevc, None).starts_with("fps=60000/1001,scale_cuda=1280:720:"));
+    }
+
+    /// A phone clip: 4K HEVC stored sideways with a -90 degree display matrix.
+    fn rotated_phone_clip(rotation: i32) -> MediaInfo {
+        MediaInfo {
+            width: 2160,
+            height: 3840,
+            vcodec: "hevc".into(),
+            rotation,
+            gpu_rotatable: true,
+            ..info()
+        }
+    }
+
+    fn command_for(i: &MediaInfo, s: &Settings, gpu_decode: Option<bool>) -> Vec<String> {
+        let plan = Plan {
+            width: 728,
+            height: 1294,
+            fps: 60.0,
+            duration: 60.0,
+            video_kbps: Some(900.0),
+            ..Default::default()
+        };
+        build_commands(i, &plan, s, "o.mp4", Trim::NONE, None, gpu_decode).remove(0)
+    }
+
+    fn vf(cmd: &[String]) -> &str {
+        let at = cmd.iter().position(|a| a == "-vf").expect("a filter chain");
+        &cmd[at + 1]
+    }
+
+    /// A rotated source whose display matrix is a plain turn is decoded by NVDEC and turned
+    /// upright on the GPU before scaling; its rotation is cleared so the output doesn't
+    /// carry it as well.
+    #[test]
+    fn rotated_sources_are_turned_on_the_gpu() {
+        let s = Settings::default();
+        let phone = rotated_phone_clip(-90);
+        let enc = s.encoder_spec();
+        assert!(use_gpu_decode(&phone, &s, enc));
+        let cmd = command_for(&phone, &s, None);
+        let joined = cmd.join(" ");
+        assert!(
+            joined.contains(
+                "-hwaccel cuda -hwaccel_output_format cuda -extra_hw_frames 8 \
+                 -display_rotation:v:0 0 -i C:\\v\\my clip.mp4 -map 0:v:0"
+            ),
+            "{joined}"
+        );
+        assert_eq!(
+            vf(&cmd),
+            "transpose_cuda=dir=clock,scale_cuda=728:1294:interp_algo=4:format=nv12"
+        );
+        // The frame-rate filter of a variable-rate source comes first.
+        let vfr = MediaInfo {
+            variable_fps: true,
+            ..phone.clone()
+        };
+        assert_eq!(
+            vf(&command_for(&vfr, &s, None)),
+            "fps=60/1,transpose_cuda=dir=clock,scale_cuda=728:1294:interp_algo=4:format=nv12"
+        );
+        // Turbo changes the encoder settings only.
+        let turbo = Settings {
+            turbo: true,
+            ..Default::default()
+        };
+        assert!(vf(&command_for(&phone, &turbo, None)).starts_with("transpose_cuda=dir=clock,"));
+        // Every quarter and half turn, as ffprobe states them.
+        for (rotation, dir) in [
+            (-90, "clock"),
+            (270, "clock"),
+            (90, "cclock"),
+            (-270, "cclock"),
+            (180, "reversal"),
+            (-180, "reversal"),
+        ] {
+            let i = rotated_phone_clip(rotation);
+            assert_eq!(gpu_transpose(&i), Some(dir), "{rotation}");
+            assert!(
+                vf(&command_for(&i, &s, None)).starts_with(&format!("transpose_cuda=dir={dir},"))
+            );
+        }
+    }
+
+    /// Rotations the GPU path doesn't handle (mirrored or odd-angle matrices, the old
+    /// `rotate` tag), CPU decoding (by choice, by the automatic choice for H.264, or as the
+    /// fallback when NVDEC fails) and CPU encoders keep the 2.0.0 commands: ffmpeg turns
+    /// the picture itself, and nothing about rotation is added.
+    #[test]
+    fn other_rotated_sources_keep_cpu_rotation() {
+        let s = Settings::default();
+        let untouched = |cmd: &[String]| {
+            let joined = cmd.join(" ");
+            !joined.contains("transpose") && !joined.contains("-display_rotation")
+        };
+        let cpu_path = |cmd: &[String]| {
+            untouched(cmd)
+                && cmd
+                    .join(" ")
+                    .contains("-init_hw_device cuda=cu -filter_hw_device cu -i ")
+                && vf(cmd) == "format=nv12,hwupload_cuda,scale_cuda=728:1294:interp_algo=4"
+        };
+        let tag_only = MediaInfo {
+            gpu_rotatable: false,
+            ..rotated_phone_clip(-90)
+        };
+        assert_eq!(gpu_transpose(&tag_only), None);
+        assert!(!use_gpu_decode(&tag_only, &s, s.encoder_spec()));
+        assert!(cpu_path(&command_for(&tag_only, &s, None)));
+        let phone = rotated_phone_clip(-90);
+        assert!(
+            cpu_path(&command_for(&phone, &s, Some(false))),
+            "NVDEC fallback"
+        );
+        let cpu = Settings {
+            decoder: Decoder::Cpu,
+            ..Default::default()
+        };
+        assert!(cpu_path(&command_for(&phone, &cpu, None)));
+        let h264 = MediaInfo {
+            vcodec: "h264".into(),
+            ..phone.clone()
+        };
+        assert!(
+            cpu_path(&command_for(&h264, &s, None)),
+            "auto decodes H.264 on the CPU"
+        );
+        let gpu = Settings {
+            decoder: Decoder::Gpu,
+            ..Default::default()
+        };
+        assert!(vf(&command_for(&h264, &gpu, None)).starts_with("transpose_cuda=dir=clock,"));
+        // A 10-bit source is turned on the GPU only when the output keeps 10 bits.
+        let ten_bit_clip = MediaInfo {
+            pix_fmt: "yuv420p10le".into(),
+            bit_depth: 10,
+            ..phone.clone()
+        };
+        assert!(cpu_path(&command_for(&ten_bit_clip, &s, None)));
+        let ten_bit_out = Settings {
+            ten_bit: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            vf(&command_for(&ten_bit_clip, &ten_bit_out, None)),
+            "transpose_cuda=dir=clock,scale_cuda=728:1294:interp_algo=4:format=p010le"
+        );
+        let x264 = Settings {
+            encoder: "libx264".into(),
+            ..Default::default()
+        };
+        let cmd = command_for(&phone, &x264, None);
+        assert!(untouched(&cmd) && !cmd.join(" ").contains("cuda"));
+        // Unrotated sources are unchanged too.
+        let landscape = MediaInfo {
+            vcodec: "hevc".into(),
+            ..info()
+        };
+        assert!(untouched(&command_for(&landscape, &s, None)));
     }
 
     #[test]

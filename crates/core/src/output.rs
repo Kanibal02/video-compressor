@@ -151,6 +151,7 @@ mod tests {
             pix_fmt: String::new(),
             bit_depth: 8,
             rotation: 0,
+            gpu_rotatable: false,
             hdr: false,
             color_trc: String::new(),
             color_primaries: String::new(),

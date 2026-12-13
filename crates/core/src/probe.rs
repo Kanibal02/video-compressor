@@ -45,7 +45,15 @@ pub struct MediaInfo {
     pub vcodec: String,
     pub pix_fmt: String,
     pub bit_depth: u32,
+    /// Degrees, as ffprobe states them (the display matrix's counter-clockwise rotation;
+    /// the old `rotate` tag when there is no matrix).
     pub rotation: i32,
+    /// The rotation comes from a display matrix that is a plain quarter or half turn (90,
+    /// 180 or 270 degrees, not mirrored), which the GPU can apply with `transpose_cuda`
+    /// (see [`crate::command`]). False for unrotated sources and for mirrored, odd-angle or
+    /// tag-only rotations, which ffmpeg turns on the CPU. Left out of the JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpu_rotatable: bool,
     pub hdr: bool,
     pub color_trc: String,
     pub color_primaries: String,
@@ -227,6 +235,31 @@ fn has_irregular_frame_times(data: &Value, index: Option<i64>) -> bool {
     odd * 10 > gaps.len()
 }
 
+/// True when the display matrix of a side-data entry only turns the picture: its 2x2 part
+/// is a rotation by a multiple of 90 degrees (entries 0 or +-1.0 in 16.16 fixed point, a
+/// positive determinant), so no mirroring and no scaling. ffprobe prints the matrix as
+/// three rows of `index: a b u`. False when it is missing or unreadable.
+fn display_matrix_turns_only(sd: &Map<String, Value>) -> bool {
+    let Some(text) = get_str(sd, "displaymatrix") else {
+        return false;
+    };
+    let rows: Vec<Vec<i64>> = text
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(_, rest)| {
+            rest.split_whitespace()
+                .map_while(|n| n.parse().ok())
+                .collect()
+        })
+        .collect();
+    let [a, b, c, d] = match rows.as_slice() {
+        [r0, r1, _] if r0.len() == 3 && r1.len() == 3 => [r0[0], r0[1], r1[0], r1[1]],
+        _ => return false,
+    };
+    const ONE: i64 = 1 << 16;
+    [a, b, c, d].iter().all(|x| [0, ONE, -ONE].contains(x)) && a * d - b * c > 0
+}
+
 /// The part of [`probe`] that interprets ffprobe's JSON (separate so it can be tested).
 /// The end of the last video (`v`) or audio track, when all of them state a duration.
 fn media_end(v: &Map<String, Value>, streams: &[Value]) -> Option<f64> {
@@ -284,12 +317,17 @@ fn parse_probe(
     }
 
     let mut rotation: i64 = 0;
+    let mut gpu_rotatable = false;
     if let Some(list) = v.get("side_data_list").and_then(Value::as_array) {
         for sd in list.iter().filter_map(Value::as_object) {
             if let Some(r) = sd.get("rotation")
                 && let Some(f) = value_f64(r).filter(|f| f.is_finite())
             {
                 rotation = trunc_i64(f);
+                gpu_rotatable = f == rotation as f64
+                    && rotation.rem_euclid(90) == 0
+                    && rotation.rem_euclid(360) != 0
+                    && display_matrix_turns_only(sd);
             }
         }
     }
@@ -380,6 +418,7 @@ fn parse_probe(
         pix_fmt,
         bit_depth,
         rotation,
+        gpu_rotatable,
         hdr,
         variable_fps,
         color_trc: trc,
@@ -657,10 +696,69 @@ mod tests {
         let info = parse_probe("a", &fast, || Ok(77)).unwrap();
         assert_eq!(info.fps_frac, "90000/1");
         assert_eq!(info.rotation, 90);
+        assert!(!info.gpu_rotatable, "the old rotate tag is left to ffmpeg");
         assert_eq!(info.size, 77);
         assert_eq!(info.vcodec, "?");
         let none = json!({"streams": [{"codec_type": "video"}], "format": {"duration": 2}});
         assert_eq!(parse_probe("a", &none, || Ok(1)).unwrap().fps_frac, "30/1");
+    }
+
+    /// Only a display matrix that plainly turns the picture by a quarter or half turn can be
+    /// applied on the GPU; mirrored, odd-angle, unreadable and tag-only rotations can't.
+    /// The matrices are what ffprobe printed for an S24 Ultra clip and for copies made with
+    /// ffmpeg's -display_rotation / -display_hflip.
+    #[test]
+    fn display_matrix_turns() {
+        let matrix = |a: i64, b: i64, c: i64, d: i64| {
+            format!(
+                "\n00000000: {a:>12} {b:>11} {:>11}\n00000001: {c:>12} {d:>11} {:>11}\n\
+                 00000002: {:>12} {:>11}  1073741824\n",
+                0, 0, 0, 0
+            )
+        };
+        let probe_with = |rotation: Value, displaymatrix: Option<String>| {
+            let mut sd = json!({"side_data_type": "Display Matrix", "rotation": rotation});
+            if let Some(m) = displaymatrix {
+                sd["displaymatrix"] = json!(m);
+            }
+            let data = json!({"streams": [{"codec_type": "video", "codec_name": "hevc",
+                                           "width": 3840, "height": 2160,
+                                           "side_data_list": [sd]}],
+                              "format": {"duration": "79.6", "size": "1"}});
+            parse_probe("a.mp4", &data, no_disk).unwrap()
+        };
+        const ONE: i64 = 65536;
+        let phone = probe_with(json!(-90), Some(matrix(0, ONE, -ONE, 0)));
+        assert_eq!(
+            (
+                phone.rotation,
+                phone.gpu_rotatable,
+                phone.width,
+                phone.height
+            ),
+            (-90, true, 2160, 3840)
+        );
+        assert!(probe_with(json!(90), Some(matrix(0, -ONE, ONE, 0))).gpu_rotatable);
+        let upside_down = probe_with(json!(-180), Some(matrix(-ONE, 0, 0, -ONE)));
+        assert!(upside_down.gpu_rotatable);
+        assert_eq!((upside_down.width, upside_down.height), (3840, 2160));
+        // Turned and mirrored: ffprobe still says 90.
+        assert!(!probe_with(json!(90), Some(matrix(0, -ONE, -ONE, 0))).gpu_rotatable);
+        // Scaled, an odd angle, no rotation, no matrix text.
+        assert!(!probe_with(json!(-90), Some(matrix(0, 2 * ONE, -2 * ONE, 0))).gpu_rotatable);
+        assert!(!probe_with(json!(-45.5), Some(matrix(0, ONE, -ONE, 0))).gpu_rotatable);
+        assert!(!probe_with(json!(0), Some(matrix(ONE, 0, 0, ONE))).gpu_rotatable);
+        assert!(!probe_with(json!(-90), None).gpu_rotatable);
+        assert!(!probe_with(json!(-90), Some("garbage".into())).gpu_rotatable);
+        // The flag stays out of the JSON when false, as the Python version wrote it.
+        let json = serde_json::to_string(&phone).unwrap();
+        assert!(json.contains("\"gpu_rotatable\":true"));
+        let plain = probe_with(json!(0), None);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("gpu_rotatable")
+        );
     }
 
     /// A timecode/data track that outlasts the video and audio doesn't count; small

@@ -58,6 +58,7 @@ fn media(i: usize, path: &Path) -> MediaInfo {
         pix_fmt: "yuv420p".into(),
         bit_depth: 8,
         rotation: 0,
+        gpu_rotatable: false,
         hdr: i % 11 == 4,
         color_trc: String::new(),
         color_primaries: String::new(),
