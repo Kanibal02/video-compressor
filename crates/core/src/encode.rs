@@ -655,6 +655,16 @@ mod tests {
             NvencFailure::Unsupported
         );
         assert_eq!(classify_nvenc_failure(decode), NvencFailure::Other);
+        // An ffmpeg older than the bundled one, without `transpose_cuda` (rotated sources'
+        // GPU path) or `-display_rotation`, rejects the command at once. Anything but
+        // Busy with NVDEC on is redone on the CPU path, as 2.0.0 encoded those files.
+        // The bundled ffmpeg's wording, with the names misspelt to provoke it:
+        let no_filter = "[AVFilterGraph @ 0000026a27050600] No such filter: 'transpose_cuda'\n\
+            Error opening output file -.\nError opening output files: Filter not found";
+        let no_option = "Unrecognized option 'display_rotation:v:0'.\n\
+            Error splitting the argument list: Option not found";
+        assert_eq!(classify_nvenc_failure(no_filter), NvencFailure::Other);
+        assert_eq!(classify_nvenc_failure(no_option), NvencFailure::Other);
         assert!(busy_message(busy.into()).starts_with("All of the GPU's video encoder sessions"));
         assert_eq!(busy_message("other".into()), "other");
     }

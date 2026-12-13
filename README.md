@@ -221,9 +221,11 @@ the installer get a *Download* button that opens the release page instead.
   Galaxy S24 Ultra (609 MB, H.265 NVENC, median of 3 runs on a busy PC) went from 158 s to
   19 s at 10 MB, 168 s to 22 s at 10 MB in Turbo, and 170 s to 29-39 s at 50 MB (Turbo and
   normal mode), as fast as the same video without the rotation flag (18 s at 10 MB). The
-  output files are identical to 2.0.0's: same orientation, size and picture. 10-bit videos
-  keep the old way unless 10-bit output is on: reduced to 8 bits on the graphics card, a
-  rotated 10-bit test clip came out very slightly darker and less accurate (0.18 dB PSNR).
+  output files are identical to 2.0.0's: same orientation, size and picture. This covers
+  ordinary 4:2:0 videos, which is what phones record; rotated videos with other color layouts
+  (4:4:4, 4:2:2) keep the old way. So do 10-bit videos unless 10-bit output is on: reduced to
+  8 bits on the graphics card, a rotated 10-bit test clip came out very slightly darker and
+  less accurate (0.18 dB PSNR).
 - **The Turbo button's tooltip** now says what Turbo trades: faster encodes for some quality,
   mostly visible in fast-moving scenes.
 

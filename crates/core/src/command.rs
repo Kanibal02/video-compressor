@@ -50,13 +50,22 @@ pub(crate) fn gpu_transpose(info: &MediaInfo) -> Option<&'static str> {
     }
 }
 
-/// Whether a rotated source may be decoded by NVDEC and turned on the GPU. Not when its
-/// 10-bit frames would be cut to 8 bits there: measured on a rotated 10-bit clip,
-/// `scale_cuda`'s conversion came out 0.35 luma levels (of 255) darker on average than the
-/// CPU path's and 0.18 dB lower in PSNR at the same size (it looks like truncation where
-/// the CPU rounds), so such files keep the 2.0.0 CPU path.
+/// Whether a rotated source may be decoded by NVDEC and turned on the GPU: only 4:2:0
+/// sources (what phones record), whose output was checked to be identical to the 2.0.0 CPU
+/// path's. Other layouts keep that path: a rotated 4:4:4 HEVC clip came out different
+/// (0.15 dB lower luma PSNR on one test clip, better chroma on another), and 4:2:2, which
+/// NVDEC can't decode, would cost a failed GPU start first. Not either when 10-bit frames
+/// would be cut to 8 bits there: measured on a rotated 10-bit clip, `scale_cuda`'s
+/// conversion came out 0.35 luma levels (of 255) darker on average than the CPU path's and
+/// 0.18 dB lower in PSNR at the same size (it looks like truncation where the CPU rounds).
 fn rotated_gpu_decode_ok(info: &MediaInfo, s: &Settings, enc: &EncoderSpec) -> bool {
-    gpu_transpose(info).is_some() && (info.bit_depth <= 8 || (s.ten_bit && enc.ten_bit))
+    let ten_bit_kept = s.ten_bit && enc.ten_bit;
+    gpu_transpose(info).is_some()
+        && match info.pix_fmt.as_str() {
+            "yuv420p" => true,
+            "yuv420p10le" => ten_bit_kept,
+            _ => false,
+        }
 }
 
 /// Whether to decode on the GPU (NVDEC) for this source.
@@ -1039,6 +1048,33 @@ mod tests {
             vf(&command_for(&ten_bit_clip, &ten_bit_out, None)),
             "transpose_cuda=dir=clock,scale_cuda=728:1294:interp_algo=4:format=p010le"
         );
+        // Only 4:2:0 sources: other layouts (and 12-bit) keep the CPU path, also with
+        // 10-bit output and the GPU decoder chosen.
+        for pix_fmt in [
+            "yuv444p",
+            "yuv422p",
+            "yuvj420p",
+            "yuv420p12le",
+            "yuv444p10le",
+            "",
+        ] {
+            let clip = MediaInfo {
+                pix_fmt: pix_fmt.into(),
+                bit_depth: if pix_fmt.contains('1') { 10 } else { 8 },
+                ..phone.clone()
+            };
+            for settings in [&s, &ten_bit_out, &gpu] {
+                assert!(
+                    !use_gpu_decode(&clip, settings, settings.encoder_spec()),
+                    "{pix_fmt}"
+                );
+                let cmd = command_for(&clip, settings, None);
+                assert!(
+                    untouched(&cmd) && !cmd.join(" ").contains("-hwaccel cuda"),
+                    "{pix_fmt}"
+                );
+            }
+        }
         let x264 = Settings {
             encoder: "libx264".into(),
             ..Default::default()
