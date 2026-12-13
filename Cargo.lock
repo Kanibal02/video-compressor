@@ -3593,7 +3593,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vidcomp-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "vidcomp-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3615,7 +3615,7 @@ dependencies = [
 
 [[package]]
 name = "vidcomp-gui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -3639,7 +3639,7 @@ dependencies = [
 
 [[package]]
 name = "vidcomp-queue"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "tempfile",
  "vidcomp-core",
@@ -3647,14 +3647,14 @@ dependencies = [
 
 [[package]]
 name = "vidcomp-shell"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "vidcomp-update"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "semver",
  "serde",

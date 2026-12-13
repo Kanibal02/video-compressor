@@ -56,7 +56,10 @@ pub fn update_script() -> Vec<Step> {
         expect("update.banner", "null"),
         expect_not("ui.update.last_check", "0"),
         expect("ui.update.check_on_startup", "true"),
-        contains("update.note", "You're up to date (2.0.0)"),
+        contains(
+            "update.note",
+            concat!("You're up to date (", env!("CARGO_PKG_VERSION"), ")"),
+        ),
         expect("update.installed_build", "true"),
         Step::Do(Cmd::LoadFake(20)),
         wait(1.0),
@@ -100,7 +103,11 @@ pub fn update_script() -> Vec<Step> {
         contains("update.note", "Update available: 9.9.9"),
         contains(
             "update.banner",
-            "Video Compressor 9.9.9 is available (you have 2.0.0)",
+            concat!(
+                "Video Compressor 9.9.9 is available (you have ",
+                env!("CARGO_PKG_VERSION"),
+                ")"
+            ),
         ),
         Step::ExpectShown("update:Update now", true),
         Step::ExpectShown("update:Download", false),

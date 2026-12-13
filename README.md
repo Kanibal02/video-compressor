@@ -213,6 +213,20 @@ update closes it. If the update fails, the app is not restarted; the next time y
 tells you the update did not finish and where setup's log is. Copies that weren't installed with
 the installer get a *Download* button that opens the release page instead.
 
+## What's new in 2.0.1
+
+- **Portrait phone videos compress much faster with NVIDIA cards.** Videos that a phone stores
+  sideways with a rotation flag were decoded on the CPU; now the graphics card decodes and
+  turns them, as it already did for other H.265 files. An 80 s 4K H.265 clip from a Samsung
+  Galaxy S24 Ultra (609 MB, H.265 NVENC, median of 3 runs on a busy PC) went from 158 s to
+  19 s at 10 MB, 168 s to 22 s at 10 MB in Turbo, and 170 s to 29-39 s at 50 MB (Turbo and
+  normal mode), as fast as the same video without the rotation flag (18 s at 10 MB). The
+  output files are identical to 2.0.0's: same orientation, size and picture. 10-bit videos
+  keep the old way unless 10-bit output is on: reduced to 8 bits on the graphics card, a
+  rotated 10-bit test clip came out very slightly darker and less accurate (0.18 dB PSNR).
+- **The Turbo button's tooltip** now says what Turbo trades: faster encodes for some quality,
+  mostly visible in fast-moving scenes.
+
 ## What's new in 2.0
 
 - **Rewritten from the ground up in Rust.** One native program instead of a bundled Python
