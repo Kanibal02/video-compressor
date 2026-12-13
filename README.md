@@ -59,12 +59,16 @@ remove it from the list.
 **Trim**: to compress only part of a clip, double-click its **Trim** cell (or right-click →
 *Set trim...*) and enter a start and an end, written as `75`, `1:15` or `0:01:15.5`.
 
-**⚡ Turbo** uses the encoder's fastest settings, for more speed. With H.265 on an NVIDIA card
-it was about twice as fast as normal mode (1.9-2.2x) on four of the five cases measured (for
+**⚡ Turbo** uses the encoder's fastest settings, for more speed. With H.265 on an NVIDIA card,
+on a PC that was busy with other programs, it was about twice as fast as normal mode (1.9-2.2x)
+on four of the five cases measured (for
 example the 100 s 4K recording at 10 MB: 21.7 s instead of 40.8 s) and 1.1x on the fifth (the 40 s 4K AV1
-clip: 12.1 s instead of 13.4 s); see [Speed and accuracy](#speed-and-accuracy). Quality at the
-same size (VMAF) was the same on the recording (85.2 against 85.1) and 3.6 points lower on the
-40 s clip (72.7 against 76.3). Turbo with H.265 NVENC always runs the encoder's fastest preset
+clip: 12.1 s instead of 13.4 s); see [Speed and accuracy](#speed-and-accuracy).
+Those runs were not taken back to back, and on an idle PC the 40 s clip showed no gain (10.0 s
+against 9.7 s), so treat the figure as a rough guide; a cleaner benchmark is planned. Quality at
+the same size (VMAF) was the same on the recording (85.2 against 85.1) and 3.6 points lower on
+the 40 s clip (72.7 against 76.3): the difference shows mainly in fast-moving, fast-changing
+scenes, so normal mode is the better choice for those. Turbo with H.265 NVENC always runs the encoder's fastest preset
 and ignores the Encoder tab's multipass, lookahead and adaptive-quantisation settings. Turbo
 with the H.264 and AV1 encoders was not compared with normal mode.
 
@@ -173,7 +177,7 @@ Speed tips:
   30 seconds, shown as *Waiting for a free GPU encoder*) instead of failing.
 - **Parallel jobs** (Output tab) runs several files at once; the default is 2.
 - **⚡ Turbo** was about twice as fast as normal mode in four of the five cases measured with
-  H.265 (see the Turbo paragraph above).
+  H.265 on a busy PC, and no faster on one clip on an idle PC (see the Turbo paragraph above).
 
 Good to know:
 
