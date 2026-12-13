@@ -1,4 +1,4 @@
-//! Command-line video compressor (port of compress.py).
+//! Command-line video compressor: the GUI's engine and defaults for files and folders.
 //!
 //! Examples:
 //!     vidcomp clip.mp4 -s 10

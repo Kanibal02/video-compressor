@@ -1,6 +1,7 @@
 //! UI-independent job queue: adds files, analyses them, plans and runs encodes in parallel.
 //!
-//! This is the non-widget logic of the Python GUI (`vidcomp/gui.py`): the job list and its
+//! This is the non-widget logic of the app (it was part of the GUI in the 1.x Python
+//! version): the job list and its
 //! lifecycle (`analysing → ready → queued → encoding → done | failed | cancelled`), the
 //! background analysis (ffprobe + content-complexity probe, two at a time), planning with the
 //! current settings, runs with settings frozen at start, parallel encoding, cancellation

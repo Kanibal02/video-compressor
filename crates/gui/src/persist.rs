@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use vidcomp_core::Config;
 
-/// Keys of the "ui" map. Update preferences (stage 3) live in the same map.
+/// Keys of the "ui" map. Update preferences live in the same map.
 pub mod keys {
     pub const PLAY_SOUND: &str = "play_sound";
     pub const OPEN_FOLDER: &str = "open_folder_when_done";

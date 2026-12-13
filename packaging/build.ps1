@@ -505,7 +505,9 @@ function Copy-Ffmpeg([string]$Target) {
     $info = Invoke-Captured $ffmpeg @('-hide_banner', '-version')
     if ($info.ExitCode -ne 0 -or -not ($info.Out -match 'ffmpeg version (\S+)')) { Fail "'$ffmpeg -version' failed: $($info.Err)" }
     $ver = $Matches[1]
-    $config = $info.Out
+    # Newer builds end the -version text with "Exiting with exit code 0" on stdout (even with
+    # -loglevel quiet); that line is not part of the version information.
+    $config = ($info.Out -replace '(?m)^[ \t]*Exiting with exit code -?\d+[ \t]*\r?$', '').Trim()
     if ($config -notmatch '--enable-ffnvcodec') {
         Write-Warning 'this FFmpeg build has no NVIDIA support (--enable-ffnvcodec): NVENC/NVDEC will not work'
     }
@@ -553,7 +555,7 @@ Source code: $source
 ${buildsLine}
 Full version and build configuration:
 
-$($info.Out.Trim())
+$config
 "@
     return [pscustomobject]@{ Version = $ver; License = $lic; From = $bin }
 }

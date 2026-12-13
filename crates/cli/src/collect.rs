@@ -1,4 +1,5 @@
-//! Expands the command-line inputs into video files, like compress.py's `collect`.
+//! Expands the command-line inputs into video files: files as given, folders searched
+//! recursively.
 
 use std::fs;
 use std::path::{Path, PathBuf};

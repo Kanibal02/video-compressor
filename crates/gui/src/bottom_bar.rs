@@ -15,11 +15,9 @@ const AV1_TIP: &str = "AV1 - best quality per MB (~40% better than H.264).\n\
                        Discord desktop and Chrome decode it in software if the GPU can't, so it plays there;\n\
                        older phones (esp. older iPhones) and some browsers may not play it.";
 const NO_ENCODER_TIP: &str = "No encoder for this codec is available on this PC.";
-const TURBO_TIP: &str = "Fastest encoder settings, slightly lower quality at the same file size.\n\
-                         Measured on a 1440p60 clip (OBS running):\n  \
-                         H.264: 2.5x → 4.4x realtime, a bit softer in fast motion\n  \
-                         AV1:   2.3x → 4.1x realtime, practically no visible difference\n  \
-                         HEVC:  → 4.1x realtime";
+const TURBO_TIP: &str = "Encodes faster, at the cost of some quality at the same file size.\n\
+                         The difference shows mainly in fast-moving, fast-changing scenes,\n\
+                         where normal mode looks better.";
 
 /// The codec tooltip texts of the 1.x app, also used for the Encoder tab's hint.
 pub fn codec_tip(codec: Codec) -> &'static str {

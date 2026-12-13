@@ -6,9 +6,9 @@
 //!   through the helpers in `crate::widgets` and report edits with
 //!   `cx.settings_changed(resp)` / `cx.ui_changed(resp)`; the app then replans 120 ms and
 //!   saves 800 ms after the last edit (debounced in `App`), exactly like the 1.x app;
-//! - enable/visibility rules (`_update_visibility` in vidcomp/gui.py) are evaluated inline
-//!   from the current settings every frame, so they can never go stale; hidden rows are
-//!   simply not drawn;
+//! - enable/visibility rules (which rows apply to the current encoder and modes) are
+//!   evaluated inline from the current settings every frame, so they can never go stale;
+//!   hidden rows are simply not drawn;
 //! - layout: `card(title)` groups; `form_row(label_w, label, enabled, ..)` rows whose label
 //!   column (`label_width` over all labels of the tab) lines the controls up; `hint(text)`
 //!   for grey notes; `tip(resp, text)` for tooltips with the 1.x texts;

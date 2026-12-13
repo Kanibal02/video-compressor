@@ -1,5 +1,5 @@
-//! Command line of `vidcomp`, kept option-for-option compatible with the Python
-//! `compress.py`, and its mapping onto engine [`Settings`].
+//! Command line of `vidcomp`, kept option-for-option compatible with the command line of
+//! the 1.x Python version, and its mapping onto engine [`Settings`].
 
 use std::path::PathBuf;
 
@@ -123,7 +123,8 @@ fn choice<T: Copy + Send + Sync + 'static>(
     })
 }
 
-/// Python truthiness of a number: `--percent 0` etc. are ignored, as in compress.py.
+/// Python truthiness of a number: `--percent 0` etc. are ignored, as in the 1.x Python
+/// version.
 fn truthy<T: Default + PartialEq + Copy>(v: Option<T>) -> Option<T> {
     v.filter(|x| *x != T::default())
 }
@@ -170,8 +171,8 @@ impl Cli {
             s.turbo = true;
         }
 
-        // Same precedence as compress.py: percent, then bitrate, then cq; the losers are
-        // ignored entirely.
+        // Precedence: percent, then bitrate, then cq (as in the 1.x Python version); the
+        // losers are ignored entirely.
         if let Some(p) = truthy(self.percent) {
             s.target_mode = TargetMode::Percent;
             s.target_percent = p;
@@ -198,8 +199,8 @@ impl Cli {
     }
 
     /// The trim range from `--start` / `--end`; an error text for unreadable times or an
-    /// end that isn't after the start. (compress.py accepted `--start 5 --end 4` and
-    /// encoded from 5 s to the end of the file.)
+    /// end that isn't after the start. (The 1.x Python version accepted `--start 5 --end 4`
+    /// and encoded from 5 s to the end of the file.)
     pub fn trim(&self) -> Result<Trim, String> {
         let parse =
             |t: &Option<String>| parse_time(t.as_deref().unwrap_or("")).map_err(|e| e.to_string());
