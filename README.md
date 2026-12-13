@@ -195,7 +195,7 @@ Good to know:
 
 ## Updates
 
-Once a day, when the app starts, it asks GitHub whether a newer version has been released. You
+When the app starts, at most once an hour, it asks GitHub whether a newer version has been released. You
 can switch this off under **Output → Updates → Check for updates on startup**, or check by hand
 with **Check now**.
 
@@ -212,6 +212,13 @@ command still encoding from the install folder is not protected, so let it finis
 update closes it. If the update fails, the app is not restarted; the next time you start it, it
 tells you the update did not finish and where setup's log is. Copies that weren't installed with
 the installer get a *Download* button that opens the release page instead.
+
+## What's new in 2.0.2
+
+- **The app looks for updates at most once an hour instead of once a day.** When it starts, it
+  asks GitHub for a newer version if the last check was an hour or more ago. With the daily
+  limit, a release published after that day's check only showed up the next day, or after
+  clicking *Check now*.
 
 ## What's new in 2.0.1
 

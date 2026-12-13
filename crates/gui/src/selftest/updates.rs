@@ -229,7 +229,7 @@ pub fn portable_script() -> Vec<Step> {
         Step::Until(Cond::UpdateIdle, 40.0),
         expect("update.installed_build", "false"),
         mode(Mode::Available),
-        // The daily automatic check, this time finding the update.
+        // The automatic start-up check, this time finding the update.
         Step::Do(Cmd::UpdateStartupCheck),
         Step::Until(Cond::UpdateIdle, 40.0),
         wait(0.5),

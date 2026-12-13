@@ -5,7 +5,7 @@
 //!
 //! Typical GUI flow:
 //!
-//! 1. On startup, if [`should_check`] says a day has passed since the last check, call
+//! 1. On startup, if [`should_check`] says an hour has passed since the last check, call
 //!    [`check`] on a worker thread with `env!("CARGO_PKG_VERSION")`. Store the check
 //!    time even when it fails, so a rate limit or an offline machine is not hammered.
 //! 2. On [`UpdateStatus::Available`], skip it silently if the user chose "skip this
@@ -37,8 +37,9 @@ pub use release::{
 };
 pub use semver::Version;
 
-/// Suggested `min_interval_secs` for [`should_check`]: at most one automatic check a day.
-pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// Suggested `min_interval_secs` for [`should_check`]: at most one automatic check an hour.
+/// GitHub allows 60 unauthenticated API requests an hour per IP address.
+pub const CHECK_INTERVAL_SECS: u64 = 60 * 60;
 
 /// Checks GitHub for a release newer than `current_version` (see [`Updater::check`]).
 pub fn check(current_version: &str) -> Result<UpdateStatus, UpdateError> {
@@ -114,17 +115,20 @@ mod tests {
 
     #[test]
     fn should_check_table() {
-        let day = CHECK_INTERVAL_SECS;
+        let hour = CHECK_INTERVAL_SECS;
         let now = 1_796_934_840;
-        assert!(should_check(0, now, day), "never checked");
-        assert!(!should_check(now, now, day), "just checked");
-        assert!(!should_check(now - day + 1, now, day));
-        assert!(should_check(now - day, now, day), "exactly one interval");
-        assert!(should_check(now - 10 * day, now, day));
-        assert!(should_check(now + 60, now, day), "last check in the future");
-        assert!(should_check(u64::MAX, now, day));
+        assert!(should_check(0, now, hour), "never checked");
+        assert!(!should_check(now, now, hour), "just checked");
+        assert!(!should_check(now - hour + 1, now, hour));
+        assert!(should_check(now - hour, now, hour), "exactly one interval");
+        assert!(should_check(now - 10 * hour, now, hour));
+        assert!(
+            should_check(now + 60, now, hour),
+            "last check in the future"
+        );
+        assert!(should_check(u64::MAX, now, hour));
         assert!(should_check(now, now, 0), "zero interval always checks");
-        assert!(!should_check(0, 0, day), "clock at epoch, never checked");
+        assert!(!should_check(0, 0, hour), "clock at epoch, never checked");
     }
 
     #[test]

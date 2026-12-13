@@ -72,7 +72,7 @@ pub enum Request {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
-    /// The once-a-day check at startup: silent on errors, honours "Skip this version".
+    /// The check at startup (at most once an hour): silent on errors, honours "Skip this version".
     Startup,
     /// "Check now": always reports, and shows a skipped version again.
     Manual,
@@ -169,7 +169,7 @@ impl Updates {
         }
     }
 
-    /// The automatic check: at most once a day, when the user hasn't switched it off.
+    /// The automatic check: at most once an hour, when the user hasn't switched it off.
     pub fn startup(&mut self, ui_state: &UiState) {
         let prefs = ui_state.update_prefs();
         let now = vidcomp_update::unix_now();
@@ -181,7 +181,7 @@ impl Updates {
         } else if vidcomp_update::should_check(prefs.last_check, now, CHECK_INTERVAL_SECS) {
             self.start_check(Origin::Startup);
         } else {
-            log::info!("update check skipped: the last one was less than a day ago");
+            log::info!("update check skipped: the last one was less than an hour ago");
         }
     }
 
@@ -827,7 +827,7 @@ impl Updates {
         crate::probe_ui!(ui, r, "update_on_startup");
         let r = tip(
             r,
-            "At most once a day. Only asks GitHub which version is the newest;\n\
+            "At most once an hour. Only asks GitHub which version is the newest;\n\
              nothing about you or your PC is sent.",
         );
         if r.changed() {
