@@ -1,0 +1,469 @@
+//! Tests against a real ffmpeg. Each returns early (with a note) when ffmpeg isn't found.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use vidcomp_core::*;
+
+fn have_ffmpeg() -> bool {
+    let ok = ffmpeg_available();
+    if !ok {
+        eprintln!("ffmpeg/ffprobe not found - skipping");
+    }
+    ok
+}
+
+/// A test clip (testsrc2 video + sine audio) in a folder whose name has a space and a
+/// non-ASCII character, to exercise path handling.
+fn make_clip(dir: &Path, name: &str, size: &str, seconds: u32) -> PathBuf {
+    let folder = dir.join("clip dir ü");
+    std::fs::create_dir_all(&folder).expect("create clip folder");
+    let out = folder.join(name);
+    let status = Command::new(ffmpeg_path())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc2=size={size}:rate=30:duration={seconds}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("sine=frequency=440:duration={seconds}"))
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&out)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "generating the test clip failed");
+    out
+}
+
+fn part_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.to_string_lossy().contains(".part."))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn probe_real_clip() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "probe me.mp4", "640x360", 3);
+    let info = probe(&clip).unwrap();
+    assert_eq!((info.width, info.height), (640, 360));
+    assert_eq!(info.fps_frac, "30/1");
+    assert_eq!(info.fps, 30.0);
+    assert!((info.duration - 3.0).abs() < 0.2, "{}", info.duration);
+    assert_eq!(info.vcodec, "h264");
+    assert_eq!(info.bit_depth, 8);
+    assert_eq!(info.audio.len(), 1);
+    assert_eq!(info.audio[0].codec, "aac");
+    assert_eq!(info.size, std::fs::metadata(&clip).unwrap().len());
+    assert!(
+        info.describe().starts_with("360p30 · 0:03 · "),
+        "{}",
+        info.describe()
+    );
+
+    let missing = probe(&tmp.path().join("nope.mp4")).unwrap_err();
+    assert!(matches!(missing, Error::Encode(_)), "{missing:?}");
+
+    let cx = analyze_complexity(&info, Trim::NONE);
+    println!("complexity: {cx:?} ({})", complexity_label(cx));
+    assert!(cx.is_some_and(|c| c > 0.0));
+}
+
+#[test]
+fn encoder_detection() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let list = available_encoders();
+    let names: Vec<&str> = list.iter().map(|e| e.name).collect();
+    println!("available encoders: {names:?}");
+    assert!(names.contains(&"libx264"));
+    assert_eq!(
+        cached_available_encoders().map(|l| l.len()),
+        Some(list.len())
+    );
+    println!("nvenc load: {:?}", nvenc_load());
+}
+
+#[test]
+fn x264_two_pass_hits_size_target() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "source clip.mp4", "1280x720", 8);
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_size: 0.6,
+        speed: 1,
+        output_dir: tmp.path().join("out ü").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let plan = make_plan(&info, &s, None, Trim::NONE);
+    println!(
+        "plan: {} {} notes={:?}",
+        plan.summary(),
+        plan.quality,
+        plan.notes
+    );
+    assert_eq!(plan.action, Action::Encode);
+    let out = output_path_for(&info, &plan, &s, None);
+    assert!(out.ends_with("source clip_0.6MB.mp4"), "{out}");
+
+    let calib = Calibration::new();
+    let mut stages = Vec::new();
+    let mut last_frac = 0.0;
+    let mut cb = |frac: f64, _speed: Option<f64>, stage: &str| {
+        assert!((0.0..=1.0).contains(&frac));
+        last_frac = frac;
+        if stages.last().map(String::as_str) != Some(stage) {
+            stages.push(stage.to_string());
+        }
+    };
+    let r = encode(
+        &info,
+        &plan,
+        &s,
+        &out,
+        Trim::NONE,
+        &calib,
+        Some(&mut cb),
+        None,
+    )
+    .unwrap();
+    println!(
+        "result: {r:?} stages={stages:?} calib={:?}",
+        calib.snapshot()
+    );
+    assert_eq!(r.output, out);
+    assert!(Path::new(&out).is_file());
+    assert_eq!(r.size, std::fs::metadata(&out).unwrap().len());
+    assert!(!r.over_target, "{} > 600000", r.size);
+    assert!(r.size <= 600_000);
+    assert!(r.size > 300_000, "far below target: {}", r.size);
+    assert!(stages.iter().any(|s| s.starts_with("Pass 1/2")));
+    assert!(stages.iter().any(|s| s.starts_with("Pass 2/2")));
+    assert!(last_frac > 0.9);
+    assert!(calib.snapshot().contains_key("libx264|vbr"));
+    assert!(part_files(Path::new(&out).parent().unwrap()).is_empty());
+
+    let out_info = probe(Path::new(&out)).unwrap();
+    assert_eq!(out_info.short_side(), plan.short_side());
+}
+
+#[test]
+fn trimmed_quality_mode_encode() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "trim.mp4", "640x360", 6);
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_mode: TargetMode::Quality,
+        fps_mode: FpsMode::Fixed,
+        fixed_fps: 15.0,
+        audio_codec: AudioCodec::Opus,
+        container: Container::Mkv,
+        ..Default::default()
+    };
+    let trim = Trim::new(parse_time("0:01").unwrap(), parse_time("3.5").unwrap());
+    let plan = make_plan(&info, &s, None, trim);
+    assert_eq!(plan.fps_filter.as_deref(), Some("15/1"));
+    let out = tmp
+        .path()
+        .join("trimmed.mkv")
+        .to_string_lossy()
+        .into_owned();
+    let r = encode(
+        &info,
+        &plan,
+        &s,
+        &out,
+        trim,
+        &Calibration::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.attempts, 1);
+    let o = probe(Path::new(&out)).unwrap();
+    assert!((o.duration - 2.5).abs() < 0.2, "{}", o.duration);
+    assert_eq!(o.fps_frac, "15/1");
+    assert_eq!(o.audio[0].codec, "opus");
+}
+
+#[test]
+fn nvenc_encode_when_available() {
+    if !have_ffmpeg() {
+        return;
+    }
+    if !available_encoders().iter().any(|e| e.name == "hevc_nvenc") {
+        eprintln!("hevc_nvenc not available - skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "gpu.mp4", "1920x1080", 6);
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        target_size: 1.0,
+        ..Default::default()
+    };
+    let cx = analyze_complexity(&info, Trim::NONE);
+    let plan = make_plan(&info, &s, cx, Trim::NONE);
+    println!("nvenc plan: {} {} cx={cx:?}", plan.summary(), plan.quality);
+    let out = tmp
+        .path()
+        .join("gpu_out.mp4")
+        .to_string_lossy()
+        .into_owned();
+    let calib = Calibration::new();
+    let r = match encode(&info, &plan, &s, &out, Trim::NONE, &calib, None, None) {
+        Ok(r) => r,
+        // Every NVENC session is held by other processes (12 on this machine while other
+        // jobs ran): the encoder is unavailable right now, which isn't what this tests.
+        Err(Error::Encode(msg)) if msg.contains("OpenEncodeSessionEx failed") => {
+            eprintln!("no free NVENC session - skipping: {msg}");
+            return;
+        }
+        Err(e) => panic!("nvenc encode failed: {e}"),
+    };
+    println!(
+        "nvenc result: {r:?} calib={:?}",
+        calib.get("hevc_nvenc|vbr")
+    );
+    assert!(r.size <= 1_000_000 || r.over_target);
+    assert!(r.size > 0);
+    assert!(Path::new(&out).is_file());
+}
+
+#[test]
+fn ffmpeg_failure_reports_stderr_and_cleans_up() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "bad.mp4", "320x240", 1);
+    let info = probe(&clip).unwrap();
+    // An unknown filter makes ffmpeg fail at startup with a clear message on stderr.
+    let cmd: Vec<String> = [
+        ffmpeg_path().to_string_lossy().as_ref(),
+        "-hide_banner",
+        "-nostdin",
+        "-y",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-i",
+        &info.path,
+        "-vf",
+        "nosuchfilter",
+        "-f",
+        "null",
+        "-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let err = run_ffmpeg(&cmd, 1.0, None, None, false, None, "Encoding").unwrap_err();
+    println!("error: {err}");
+    assert!(
+        matches!(&err, Error::Encode(m) if m.contains("nosuchfilter")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn cancel_mid_encode() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "long.mp4", "1280x720", 30);
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        speed: 7,
+        target_size: 3.0,
+        // Normal priority so the first progress report isn't starved when other processes
+        // load the CPU.
+        low_priority: false,
+        ..Default::default()
+    };
+    let plan = make_plan(&info, &s, None, Trim::NONE);
+    let out = tmp
+        .path()
+        .join("cancelled.mp4")
+        .to_string_lossy()
+        .into_owned();
+    let token = CancelToken::new();
+    let (tx, rx) = mpsc::channel();
+
+    let worker = {
+        let token = token.clone();
+        let out = out.clone();
+        std::thread::spawn(move || {
+            let mut sent = false;
+            let mut cb = |_f: f64, _s: Option<f64>, _st: &str| {
+                if !sent {
+                    sent = true;
+                    let _ = tx.send(());
+                }
+            };
+            encode(
+                &info,
+                &plan,
+                &s,
+                &out,
+                Trim::NONE,
+                &Calibration::new(),
+                Some(&mut cb),
+                Some(&token),
+            )
+        })
+    };
+    rx.recv_timeout(Duration::from_secs(120))
+        .expect("no progress reported");
+    let t = Instant::now();
+    token.cancel();
+    let result = worker.join().expect("encode thread panicked");
+    let took = t.elapsed();
+    println!("cancel returned after {took:?}");
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(took < Duration::from_secs(5));
+    assert!(!Path::new(&out).exists());
+    assert!(
+        part_files(tmp.path()).is_empty(),
+        "{:?}",
+        part_files(tmp.path())
+    );
+}
+
+#[test]
+fn cancelled_token_kills_new_processes() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let token = CancelToken::new();
+    token.cancel();
+    let cmd: Vec<String> = [
+        ffmpeg_path().to_string_lossy().as_ref(),
+        "-hide_banner",
+        "-nostdin",
+        "-progress",
+        "pipe:1",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1280x720:rate=30:duration=600",
+        "-c:v",
+        "libx264",
+        "-f",
+        "null",
+        "-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let t = Instant::now();
+    let err = run_ffmpeg(&cmd, 600.0, None, Some(&token), true, None, "Encoding").unwrap_err();
+    assert!(err.is_cancelled());
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+/// Decoding errors ffmpeg reports for `path` (empty for a clean file).
+fn decode_errors(path: &Path) -> String {
+    let out = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "null", "-"])
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Two encodes given the same output name at the same time (same-stem sources with
+/// "overwrite" on, or the same name spelt in another case) used to write into one `.part`
+/// file: one failed, the other reported success with a corrupt file. Each must now get a
+/// file of its own.
+#[test]
+fn parallel_encodes_to_one_name_get_separate_files() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "a.mp4", "640x360", 4);
+    let info = probe(&clip).unwrap();
+    let out_dir = tmp.path().join("out");
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_size: 0.3,
+        speed: 1,
+        overwrite: true,
+        ..Default::default()
+    };
+    let plan = make_plan(&info, &s, None, Trim::NONE);
+    let upper = out_dir.join("A_0.3MB.mp4").to_string_lossy().into_owned();
+    // On Windows "a_..." is the same file as "A_..."; elsewhere use the identical name.
+    let lower = if cfg!(windows) {
+        out_dir.join("a_0.3MB.mp4").to_string_lossy().into_owned()
+    } else {
+        upper.clone()
+    };
+    let calib = Calibration::new();
+    let results: Vec<Result<EncodeResult>> = std::thread::scope(|scope| {
+        [&upper, &lower]
+            .map(|out| {
+                let (info, plan, s, calib) = (&info, &plan, &s, &calib);
+                scope.spawn(move || encode(info, plan, s, out, Trim::NONE, calib, None, None))
+            })
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    let outputs: Vec<String> = results
+        .into_iter()
+        .map(|r| r.expect("both encodes succeed").output)
+        .collect();
+    println!("outputs: {outputs:?}");
+    assert_ne!(
+        outputs[0].to_lowercase(),
+        outputs[1].to_lowercase(),
+        "same file"
+    );
+    for out in &outputs {
+        let errors = decode_errors(Path::new(out));
+        assert!(errors.is_empty(), "{out}: {errors}");
+    }
+    assert!(part_files(&out_dir).is_empty());
+}

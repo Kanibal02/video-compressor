@@ -1,0 +1,29 @@
+[package]
+name = "vidcomp-core"
+description = "Video Compressor engine: probing, content analysis, planning and encoding (no UI code)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+# float_roundtrip: serde_json's default float parser can be 1 ulp off. Python's json is exact, and
+# plans compare trims against `duration - 0.01`, so an ulp decides whether a file counts as trimmed
+# (found by differential fuzzing against the Python engine).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tempfile = "3"
+
+[target."cfg(not(windows))".dependencies]
+shared_child = "1.1"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

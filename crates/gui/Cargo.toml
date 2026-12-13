@@ -1,0 +1,60 @@
+[package]
+name = "vidcomp-gui"
+description = "Video Compressor desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "video-compressor"
+path = "src/main.rs"
+
+[features]
+default = ["cpu-host"]
+# The GPU-free host (CPU rasteriser + GDI), used when no hardware GPU adapter works.
+# Only switch it off to measure what it costs.
+cpu-host = ["dep:softbuffer", "dep:bytemuck"]
+# Scripted in-app self-test and fake jobs (VIDCOMP_SELFTEST). Never enabled in release packaging.
+# sha2: the fake GitHub release server publishes the test installer's digest.
+selftest = ["dep:sha2"]
+
+[dependencies]
+vidcomp-core.workspace = true
+vidcomp-queue.workspace = true
+vidcomp-update.workspace = true
+vidcomp-shell.workspace = true
+serde_json.workspace = true
+
+# wgpu renderer only. egui's bundled fonts are left out: the app loads Segoe UI from Windows
+# and finds anything else (emoji, CJK file names) through the system font fallback.
+eframe = { version = "0.38", default-features = false, features = [
+    "wgpu",
+    "accesskit",
+    "clipboard",
+    "system_fonts",
+] }
+egui = { version = "0.38", default-features = false }
+egui_extras = { version = "0.38", default-features = false }
+# The same egui-winit eframe uses (input, IME, clipboard and cursors for the CPU host).
+egui-winit = { version = "0.38", default-features = false }
+egui_system_font_provider = "0.38"
+raw-window-handle = "0.6"
+rfd = "0.18"
+log = "0.4"
+softbuffer = { version = "0.4.8", default-features = false, optional = true }
+bytemuck = { version = "1", optional = true }
+sha2 = { version = "0.11.3", optional = true }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"

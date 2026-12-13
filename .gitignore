@@ -1,8 +1,7 @@
-__pycache__/
-*.pyc
 settings.json
 settings.json.tmp
 *.part.mp4
 *.part.mkv
 build/
 dist/
+target/

@@ -1,0 +1,21 @@
+[package]
+name = "vidcomp-cli"
+description = "Command-line video compressor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "vidcomp"
+path = "src/main.rs"
+
+[dependencies]
+vidcomp-core.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = "3.5"
+
+[dev-dependencies]
+tempfile = "3"
+serde_json.workspace = true

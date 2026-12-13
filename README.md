@@ -1,147 +1,317 @@
 # Video Compressor
 
-Compress videos to an exact file size (Discord's 10 / 50 / 500 MB limits, for example) using your GPU's
-hardware encoder. It works out the best resolution, framerate and bitrate for each clip, and you can lock
-any of them yourself.
+Shrink videos to an exact file size (Discord's 10 / 50 / 500 MB limits, for example) using your
+graphics card's video encoder. Drop clips in, pick a size, press **Compress**. The app works out
+the resolution, framerate and bitrate that look best for that size, and the file comes out just
+under the limit.
 
 ![Video Compressor](docs/screenshot.png)
 
-## Features
+## Download and install
 
-- **Hits a target size.** Pick a size in MB (or % of original, a bitrate, or constant quality). If an encode
-  lands over the target, it's redone with a corrected bitrate. The app also learns how much each encoder
-  overshoots, so the first try usually fits.
-- **Chooses resolution and fps.** A quick content analysis measures how hard the clip is to compress,
-  then picks the resolution/fps combination that looks best for the budget.
-  - Two sliders steer it: **keep smoothness ↔ keep detail** and **cleaner frames ↔ more pixels**.
-  - Resolution and framerate can each be *auto*, *locked to source*, or *fixed*, with min/max limits.
-- **Fast.** NVIDIA NVENC encoding (H.264 / H.265 / AV1), GPU scaling, and NVDEC for HEVC sources.
-  **⚡ Turbo** mode trades a little quality for more speed.
-- **Batch queue.** Drag in files or whole folders, with 2 encodes running in parallel by default.
-- **Trim.** Compress only part of a clip.
-- **Audio.** Keep the first track, **mix all tracks** (e.g. OBS game + mic), keep all, or drop audio.
-  AAC or Opus.
-- **Phone clips.** Converts HDR to SDR and handles rotated videos. Heights mean the short side, so
-  portrait videos work as expected.
-- **Discord-friendly.** Right-click a finished file → *Copy output file*, then paste it into Discord.
-- **CLI** for scripts and batch jobs.
+1. Download **`VideoCompressor-Setup-2.x.x.exe`** from the
+   [latest release](https://github.com/Kanibal02/video-compressor/releases/latest).
+2. Run it. It installs for your Windows user only, so it doesn't ask for admin rights.
 
-## Download
+That's all: FFmpeg (the video engine) is included, and there is nothing else to install or set up.
+The installer can also add the app to the right-click **Send to** menu (on by default) and put a
+shortcut on the desktop (off by default).
 
-Get **`VideoCompressor-Setup-x.x.x.exe`** from the [latest release](https://github.com/Kanibal02/video-compressor/releases/latest)
-and run it. You don't need Python or FFmpeg (FFmpeg is included), and installing doesn't need admin rights.
-The installer can also add the app to the right-click **Send to** menu.
+The installer isn't code-signed, so Windows SmartScreen may warn about it the first time: click
+*More info → Run anyway*. The warning means Windows cannot tell who published the file, not that
+it found anything wrong with it; the release page lists the installer's SHA-256 checksum if you
+want to check your download.
 
-The installer isn't code-signed, so Windows SmartScreen may warn about it: click *More info → Run anyway*.
+**Already using 1.x?** Just run the 2.0 installer; it replaces the old version in the same place.
+Your settings are kept and converted (see [What's new in 2.0](#whats-new-in-20)).
 
-**System requirements:** 64-bit Windows 10/11. An NVIDIA GPU gives the best speed (AV1 encoding needs an
-RTX 40-series or newer). Without a compatible GPU, the app uses CPU encoders, which are much slower.
+**System requirements:** 64-bit Windows 10 or 11.
 
-## Run from source
+- An **NVIDIA** graphics card (NVENC) gives the best speed. AV1 encoding needs an RTX 40-series
+  card or newer.
+- Intel QuickSync and AMD AMF encoders are offered when your PC has them.
+- Without a hardware encoder the app uses CPU encoders (x264, x265, SVT-AV1), which are much slower.
+- The window itself runs on any PC: when no graphics driver works (a virtual machine, a remote
+  desktop, a broken driver), the app draws its window on the CPU instead.
 
-Requires Python 3.10+ and [FFmpeg](https://ffmpeg.org/download.html) on your PATH
-(e.g. `winget install Gyan.FFmpeg`).
+**Uninstall** from Windows *Settings → Apps* (close the app first; the uninstaller asks if it is
+still open). Your settings stay in `%APPDATA%\Video Compressor`;
+delete that folder too if you want them gone.
 
-```bash
-git clone https://github.com/Kanibal02/video-compressor.git
-cd video-compressor
-pip install -r requirements.txt
-python install_sendto.py      # optional: adds "Video Compressor" to right-click > Send to
-```
+## How to use it
 
-`install_sendto.py --start-menu` also adds a Start menu entry; `--remove` removes both.
+1. **Add videos**: drag files or whole folders onto the window, use **+ Add files** (Ctrl+O) or
+   **+ Add folder**, or select videos in Explorer → right-click → **Send to → Video Compressor**.
+   If the app is already open, Send to adds the files to the open window.
+2. **Pick a size** on the **Target** tab: type a size or click a preset (8, 10, 25, 50, 100,
+   500 MB).
+3. **Pick a codec** at the bottom (H.264, H.265 or AV1) and, if you like, switch on **⚡ Turbo**.
+4. Click **Compress**. **Stop** cancels the run.
 
-## Usage
+The **Output plan** column shows what each file will become before you start (hover over it for
+resolution, framerate, bitrate, expected size and predicted quality). When a file is done, the
+**Result** column shows its size; double-click the row to show it in Explorer.
 
-### GUI
+Right-click a file for more: **Copy output file** (then paste it straight into Discord with
+Ctrl+V), show or play the output or the original, set or clear a trim, compress it again, or
+remove it from the list.
 
-Double-click `Video Compressor.pyw` (or run `python "Video Compressor.pyw"`):
+**Trim**: to compress only part of a clip, double-click its **Trim** cell (or right-click →
+*Set trim...*) and enter a start and an end, written as `75`, `1:15` or `0:01:15.5`.
 
-1. Drag videos or folders onto the window.
-2. Pick a target size, codec, and optionally ⚡ Turbo.
-3. Click **Compress**.
+**⚡ Turbo** uses the encoder's fastest settings, for more speed. With H.265 on an NVIDIA card
+it was about twice as fast as normal mode (1.9-2.2x) on four of the five cases measured (for
+example the 100 s 4K recording at 10 MB: 21.7 s instead of 40.8 s) and 1.1x on the fifth (the 40 s 4K AV1
+clip: 12.1 s instead of 13.4 s); see [Speed and accuracy](#speed-and-accuracy). Quality at the
+same size (VMAF) was the same on the recording (85.2 against 85.1) and 3.6 points lower on the
+40 s clip (72.7 against 76.3). Turbo with H.265 NVENC always runs the encoder's fastest preset
+and ignores the Encoder tab's multipass, lookahead and adaptive-quantisation settings. Turbo
+with the H.264 and AV1 encoders was not compared with normal mode.
 
-Or select videos in Explorer → right-click → **Send to → Video Compressor**. If the app is already
-open, the files are added to its queue.
+### The settings tabs
 
-The **Output plan** column previews what each file will become before you start; hover it for details.
-Settings are saved to `settings.json` next to the app.
+The panel on the right has five tabs. The defaults are fine for most people; every setting is
+saved automatically.
 
-### CLI
-
-```bash
-python compress.py clip.mp4 -s 10                        # 10 MB, everything automatic
-python compress.py clips/ -s 50 -o compressed/           # a whole folder
-python compress.py clip.mp4 -s 25 --lock-res             # keep resolution, lower fps instead
-python compress.py clip.mp4 -s 25 --fps 30               # fixed 30 fps, resolution automatic
-python compress.py clip.mp4 -s 10 --encoder av1_nvenc --turbo
-python compress.py clip.mp4 -s 8 --start 0:12 --end 0:40 --audio mix
-```
-
-Run `python compress.py -h` for all options.
-
-## Choosing a codec
-
-| Codec | Size efficiency | Plays on |
+| Tab | What it controls | Defaults |
 |---|---|---|
-| **H.264** | baseline | Everything: every browser, phone and Discord client |
-| **H.265** (default) | ~25% better | Phones, Macs, and PCs with a hardware HEVC decoder. Some browsers and old PCs can't play it |
-| **AV1** | ~40% better | Discord desktop and Chrome (decoded in software if needed). Older phones, especially iPhones, may not play it |
+| **Target** | How big the file may be: a size (MB or MiB), a % of the original, a total bitrate, or constant quality with no size limit. *How to hit the target*: a slider between keeping smoothness (fps) and keeping detail (resolution), one between cleaner frames and more pixels, and *Smart analysis*, which measures how hard each clip is to compress. *Accuracy*: safety margin, how many attempts it may make, and what to do with files that are already small enough. | 10 MB, safety margin 2%, 3 attempts, smart analysis on, files already small enough are copied |
+| **Res / FPS** | Resolution and framerate: *Auto (calculated)*, *Lock to source* or *Fixed*, with lower and upper limits, the framerates Auto may choose from, and whether to prefer even divisions (60 → 30 rather than 60 → 48, which avoids judder). Heights mean the short side, so portrait phone videos work as expected. | Auto, 360p to 2160p, 24 to 240 fps |
+| **Encoder** | Codec and encoder, speed preset (1 fastest ... 7 slowest), VBR or CBR, NVENC multipass and lookahead, adaptive quantisation, 10-bit output, decoder (CPU or NVDEC), scaler, and converting HDR phone clips to normal colours. | H.265 NVENC, speed 4, VBR, quarter-resolution multipass, spatial + temporal AQ on, HDR → SDR on |
+| **Audio** | Keep the first audio track, **mix all tracks into one** (e.g. OBS game + mic), keep all, or drop audio; AAC, Opus or copy; bitrate; downmix to mono. | First track, AAC 128 kbps, lowered automatically when the size budget is tiny |
+| **Output** | Where files go (next to the original or a folder of your choice), the file name pattern (`{name} {target} {res} {fps} {codec}`), MP4 or MKV, overwrite or number duplicates, strip metadata; how many files to encode at once and low process priority; a sound and/or opening the folder when a run finishes; the **Send to** menu entry; update checks. | Next to the original, `{name}_{target}`, MP4, 2 files at once, low priority on, sound on |
+
+Settings live in `%APPDATA%\Video Compressor\settings.json`, together with a log file
+(`video-compressor.log`) that helps when reporting a problem. For a portable copy, put a
+`settings.json` next to `Video Compressor.exe` and the app keeps its settings there instead.
+
+### Send to
+
+**Send to → Video Compressor** in Explorer's right-click menu adds the selected videos or folders
+to the queue. You can switch it on or off at any time under **Output → Explorer → Add to the
+right-click Send to menu**; that is the same entry the installer creates, so there is never a
+second one.
+
+### Choosing a codec
+
+| Codec | Quality at the same file size | Plays on |
+|---|---|---|
+| **H.264** | lowest of the three | Everything: every browser, phone and Discord client |
+| **H.265** (default) | better than H.264 | Phones, Macs, and PCs with a hardware HEVC decoder. Some browsers and very old PCs can't play it |
+| **AV1** | generally the best | Discord desktop and Chrome (decoded in software if needed). Older phones, especially iPhones, may not play it |
 
 If the people watching might be on old devices, use H.264.
 
-## Performance
+### Speed and accuracy
 
-Measured on an RTX 4070 Super + i5-13600K, full-length real clips, **with OBS's replay buffer running
-in the background** (it used ~40% of the GPU encoder the whole time):
+Measured on one PC (RTX 4070 SUPER, H.265 NVENC, Turbo, command line, one file per run,
+default settings, 1.0.0 with fresh settings) on 2026-12-12, while other programs were also
+using the PC and the graphics card's encoder. Read the columns against each other; the seconds
+would be lower on an idle PC. Time is the whole run; size is the output as a % of the target;
+*encodes* is how many full encodes it took.
 
-| Clip | Target | Before tuning | Now |
-|---|---|---|---|
-| 1440p60 HEVC OBS recording, 1:13 | 100 MB | 1.97x realtime | 3.3x (H.264) |
-| 1080p60 H.264 edit, 0:56 | 25 MB | 2.63x | 4.5x (H.264) |
-| 1440p **120 fps** HEVC, 136 Mbps, 2:49 | 100 MB | - | ~5x in every mode (decode-limited) |
+| Source | Target | 1.0.0 time · size · encodes | 2.0.0 time · size · encodes | VMAF 1.0.0 → 2.0.0 |
+|---|---|---|---|---|
+| 4K60 AV1 recording, 100 s | 10 MB | 43.5 s · 95.6% · 2 | 21.7 s · 96.8% · 1 | 81.1 → 85.2 |
+| 4K60 AV1 clip, 40 s | 10 MB | 15.2 s · 91.9% · 1 | 12.1 s · 98.0% · 1 | 68.0 → 72.7 |
+| 4K60 H.264 recording, 3.5 min (1.9 GB) | 50 MB | 122.5 s · 94.1% · 2 | 46.8 s · 97.7% · 1 | not measured |
+
+Times are medians of 2 runs (1.0.0) and 3 runs (2.0.0); the 1.9 GB file was run once with
+each. VMAF is from one run, computed on every 12th frame.
+The 2.0.0 column was measured a few hours before the final build. The final build, timed
+against that one on three cases (3 runs each, idle PC), writes identical files and takes
+0.1-0.4 s longer per run, because it lets the check of the NVIDIA encoders finish before the
+analysis uses them (16.4 → 16.8 s on the first row's case, 9.9 → 10.0 s on the second's).
+
+What this shows:
+
+- **Turbo with H.265 is 2x to 2.6x faster than 1.0.0** where 1.0.0 needed a second encode (its
+  first one came out over the target), and 1.26x faster where it also needed only one. Three
+  things add up: 2.0.0 hits the size on the first encode, its Turbo runs the H.265 encoder at a
+  faster preset, and it starts encoding sooner.
+- **Normal mode** was compared on an idle PC on 2026-12-11 with an earlier 2.0.0 build: 1.7-1.8x
+  faster where 1.0.0 needed two encodes (the 100 s recording at 10 MB: 21.5 s against 36.8 s)
+  and the same time where it needed one (the 40 s clip: 11.9 s both). Since then normal mode
+  produces the same files for these sources and starts about 2 s sooner per run.
+- **Size**: with the H.265 and H.264 NVENC encoders every measured file came out at 96.5-98.2%
+  of the target after one encode, never over (16 cases: sources of 12 s to 3.5 min, targets of
+  10 to 100 MB). A wider check of the final engine (342 cases: the 40 s clip, the 100 s
+  recording, a 40 s cut of the 3.5 min recording and a 1440p H.265 copy of that cut, whole or
+  cut to 3-40 s, targets of 2-50 MB, all three NVENC encoders, Turbo and normal mode) found no
+  file over the target, and
+  H.265 and H.264 on clips of 10 s and longer at 93.2-98.9% (156 cases). Outside that:
+  - **AV1 on NVENC can land far under the target** on low-bitrate 4K content: its encoder
+    leaves part of the requested bitrate unused. The 100 s recording at 50 MB came out at
+    64.4% in Turbo and 61.9% in normal mode, a 20 s cut of it at 10 MB at 64.0% and 61.5%,
+    the whole recording at 10 MB at 91.5% and 94.0%, and the 40 s clip at 10 MB at 96.8%
+    (Turbo). 12 of the 78 AV1 cases of 10 s and longer were under 90%. Making it use the bits
+    (no B-frames) lowered the picture quality in every case checked, so it stays this way;
+    pick H.265 when the size matters.
+  - **Clips of a few seconds** vary more, because the encoder's start is a bigger part of
+    them. 3 s and 6 s cuts (18 each, one encode each): H.265 normal 92.9-99.4%, H.265 Turbo
+    91.6-97.6%, H.264 normal 94.3-98.4%, H.264 Turbo 95.2-98.0%, AV1 normal 79.1-98.7%, AV1
+    Turbo 83.1-97.8%.
+  - **Clips under 3 s** (cuts of the 40 s clip and the 100 s recording at about 2 and 8 Mbps):
+    H.265 in normal mode needed a second or third encode for 21 of 40 cuts of 1-2.5 s, which
+    ended at 89.4-99.9% (3 under 90%); cuts under 1 s get one encode and are never over, but
+    landed at 77.9-95.4% (ten 0.5 s cuts, 8 under 90%). H.265 Turbo landed at 78.1-98.8%
+    with one encode each on 40 cuts of 0.5-2 s, 10 of them under 90% (5 of those were the
+    0.5 s cuts).
+- **Speed** in Turbo was about 4.5 times real time for the two 4K recordings and 3.3 times
+  for the 40 s clip, on the busy PC.
+- **Before the encode starts**, a command-line run spends about 4 s on the 4K AV1 sources
+  (3.8-4.1 s over 10 runs) on checking which encoders work, reading the file and smart analysis
+  (5 short sample encodes). The app checks the encoders only once, when it starts.
+
+These are numbers from one PC and a handful of clips; other cards, sources and targets will
+differ. Intel, AMD and CPU encoders were not measured.
 
 Speed tips:
 
-- **The GPU's encoder chip is the bottleneck, and it's shared.** OBS replay buffer, ShadowPlay or
-  a stream running in the background take a big share. The app warns you in the status bar when
-  another program is using the encoder.
-- **⚡ Turbo** measured (same bitrate, 1440p60 clip): H.264 2.5x → 4.4x at −2.7 VMAF (slightly softer in fast
-  motion); AV1 2.3x → 4.1x at −0.6 VMAF (hard to see); H.265 → 4.1x.
-- **Very high-bitrate 120 fps sources** are limited by decoding, so Turbo doesn't help there.
-- **Preset p4 is the default.** On H.264, p5–p7 were slower *and* didn't score higher on VMAF.
+- **The graphics card's encoder is shared.** OBS's replay buffer, ShadowPlay or a stream running
+  in the background take part of it. If every encoder session is busy, a file waits (up to about
+  30 seconds, shown as *Waiting for a free GPU encoder*) instead of failing.
+- **Parallel jobs** (Output tab) runs several files at once; the default is 2.
+- **⚡ Turbo** was about twice as fast as normal mode in four of the five cases measured with
+  H.265 (see the Turbo paragraph above).
 
-## How it works
+Good to know:
 
-1. **Probe:** `ffprobe` reads resolution, fps, duration, audio tracks, rotation and HDR info.
-2. **Complexity analysis:** five 1-second samples are encoded at a fixed quantizer on the GPU. The bits
-   they need show how hard the content is to compress (static desktop vs. fast gameplay).
-3. **Planning:** the app models the bitrate each resolution/fps combination needs to look good, and picks
-   the one with the smallest weighted loss for your budget and slider settings. It prefers even fps
-   divisions (60→30, not 60→48) to avoid judder. Dropping 120→60 fps counts as much less loss than 60→30.
-4. **Encode:** NVENC VBR at the computed bitrate, with lanczos GPU scaling (`scale_cuda`). The output
-   size is checked afterwards, and the file is re-encoded if it's over the target.
+- **Two paused helper processes.** While the app or `vidcomp` is open, Task Manager shows one
+  suspended `ffmpeg.exe` and one `ffprobe.exe` under it, about 2 MB each. They are there on
+  purpose: on Windows the first start of these large programs takes about 0.7 s and later starts
+  0.06 s while one is already loaded, so every analysis and encode begins sooner. They never
+  run and they end with the app. They do keep `ffmpeg.exe` and `ffprobe.exe` in use, so close
+  the app before replacing or updating an FFmpeg of your own. Setting the environment variable
+  `VIDCOMP_NO_WARM=1` switches them off.
+- **Variable frame rate.** A recording whose frames don't come at a steady rate is encoded at
+  its nominal constant rate (a frame is repeated where the source has none), because the
+  encoder can only hit a size at a steady rate. Without this, two test files with half their
+  frames missing came out at 52-55% of the target; now they come out like a steady-rate file.
 
-## Project layout
+## Updates
+
+Once a day, when the app starts, it asks GitHub whether a newer version has been released. You
+can switch this off under **Output → Updates → Check for updates on startup**, or check by hand
+with **Check now**.
+
+The check is a single request to GitHub's public release list. It sends nothing about you or your
+PC: no app version, no Windows version, no ID, only a generic "video-compressor-updater" label
+(like any web request, GitHub sees your IP address).
+
+When there is a new version, a banner offers **Update now**, **What's new** and **Skip this
+version**. *Update now* downloads the installer from GitHub, checks that its size and SHA-256
+checksum match what GitHub publishes for the file, asks you, then closes the app, updates it
+(you only see a progress bar, no setup questions) and starts it again. It never interrupts a
+compression running in the app: it offers to update when the run has finished. A `vidcomp`
+command still encoding from the install folder is not protected, so let it finish first: the
+update closes it. If the update fails, the app is not restarted; the next time you start it, it
+tells you the update did not finish and where setup's log is. Copies that weren't installed with
+the installer get a *Download* button that opens the release page instead.
+
+## What's new in 2.0
+
+- **Rewritten from the ground up in Rust.** One native program instead of a bundled Python
+  and Qt runtime. The app itself (without FFmpeg, which is the same in both) is about 19 MB
+  instead of 107 MB, and the installer is about 89 MB instead of 111 MB.
+- **New window drawn on the graphics card**, with an automatic fallback that draws on the CPU when
+  no graphics driver works. If the graphics driver stops working while the app is open, it
+  restarts itself in CPU mode and keeps the files that weren't finished.
+- **Lands right under the target, on the first try.** In the H.265 and H.264 NVENC measurements
+  above every file came out at 96.5-98.2% of the target after one encode (AV1 and clips of a
+  few seconds vary more, see [Speed and accuracy](#speed-and-accuracy)); 1.0.0 often overshot
+  on its first encode and had to encode again (ending at 94-96%). The default safety margin is
+  now 2% (was 3%), and quarter-resolution multipass is now the default for non-Turbo NVENC
+  encodes.
+- **Faster Turbo with H.265 on NVIDIA cards**: 2x to 2.6x faster than 1.0.0 on the two long
+  recordings measured, with a higher VMAF at the same size (see
+  [Speed and accuracy](#speed-and-accuracy)).
+- **Starts encoding sooner**: the check of which encoders work runs while the first file is
+  read and analysed, and FFmpeg is kept loaded between steps.
+- **Variable-frame-rate recordings** are no longer encoded far under the target size (two test
+  files came out at 52-55% of it).
+- **Very short clips** (3-10 s) vary less in size: 18 cuts of 3-9 s came out at 94.3-98.6% of
+  the target with H.265 Turbo, where the same cuts gave 91.0-99.4% before, two of the 18 after a
+  second encode; with H.265 in normal mode, 18 cuts of 3 and 6 s went from 79.9-97.8% to
+  92.9-99.4%. Clips under 3 s still vary widely (see [Speed and accuracy](#speed-and-accuracy)).
+- **Your 1.x settings are carried over** and converted to the new defaults where they were still
+  on the old ones. What 1.x had learned about your encoder's file sizes is reset once, because it
+  described the old rate control.
+- **Busy graphics card**: an encode waits up to about 30 seconds for a free NVENC session instead
+  of failing.
+- **No more name clashes**: two files in one run never get the same output name.
+- **Correct length for recordings with a data or timecode track** that is longer than the video.
+- **Built-in update checker** (see [Updates](#updates)).
+- **Send to** can be switched on and off inside the app (Output tab).
+- **Command line**: `vidcomp.exe` is installed with the app and now shows each result as a % of
+  the target and, when it needed more than one, how many attempts it took.
+
+## Command line
+
+`vidcomp.exe` is installed next to the app, in `%LOCALAPPDATA%\Programs\Video Compressor`. It uses
+the same engine and defaults as the app (not the app's saved settings), and shares what the app
+has learned about your encoder.
+
+```bat
+cd "%LOCALAPPDATA%\Programs\Video Compressor"
+vidcomp clip.mp4 -s 10                          :: 10 MB, everything automatic
+vidcomp clips\ -s 50 -o compressed\             :: a whole folder
+vidcomp clip.mp4 -s 25 --lock-res               :: keep the resolution, lower the fps instead
+vidcomp clip.mp4 -s 25 --fps 30                 :: fixed 30 fps, resolution automatic
+vidcomp clip.mp4 -s 10 --encoder av1_nvenc --turbo
+vidcomp clip.mp4 -s 8 --start 0:12 --end 0:40 --audio mix
+vidcomp clip.mp4 -s 10 --dry-run                :: only print the plan
+```
+
+Other targets: `--mib`, `--percent 25`, `--bitrate 3000` (total kbps), `--cq 28`. Run
+`vidcomp --help` for every option.
+
+## Building from source
+
+You need:
+
+- **Rust** (stable, MSVC toolchain; developed with 1.100) from [rustup.rs](https://rustup.rs),
+  with the Visual Studio Build Tools' *Desktop development with C++* workload (the linker, and
+  the Windows SDK's `rc.exe`, which puts the icon into the exe).
+- **FFmpeg** on your PATH. Getting it is up to you: the app looks for `ffmpeg.exe` and
+  `ffprobe.exe` in an `ffmpeg` folder next to its exe first, then on PATH. For NVENC support use
+  a build with NVIDIA support, e.g. a [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases)
+  `win64-gpl` build (a static one if you want to package it).
+- **[Inno Setup 6](https://jrsoftware.org/isinfo.php)**, only to build the installer
+  (`winget install JRSoftware.InnoSetup`).
+
+```bat
+git clone https://github.com/Kanibal02/video-compressor.git
+cd video-compressor
+cargo build --release              :: target\release\video-compressor.exe and vidcomp.exe
+cargo test
+cargo run --release -p vidcomp-gui
+```
+
+**Installer**: `powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build.ps1` builds
+the release exes with the C runtime linked in (in `target\x86_64-pc-windows-msvc\release`, so a
+plain `cargo build --release` is not disturbed), collects them with FFmpeg and the licence notices in
+`target\package\Video Compressor`, and writes `dist\VideoCompressor-Setup-<version>.exe` (see
+[packaging/README.md](packaging/README.md)).
+
+Project layout:
 
 ```
-vidcomp/engine.py       probing, analysis, planning, ffmpeg command building, encoding (no GUI code)
-vidcomp/gui.py          PySide6 desktop app
-compress.py             command-line interface
-Video Compressor.pyw    double-click launcher for the GUI
-install_sendto.py       adds the Send to / Start menu shortcuts (when running from source)
-packaging/              builds the Windows installer
+crates/core     vidcomp-core    the engine: probing, content analysis, planning, ffmpeg command
+                                lines, the encode loop that hits the target size, settings
+crates/queue    vidcomp-queue   the job queue, independent of any window
+crates/gui      vidcomp-gui     the desktop app (egui; GPU drawing via wgpu with a CPU fallback)
+crates/cli      vidcomp-cli     the command line (vidcomp.exe)
+crates/shell    vidcomp-shell   Windows integration: single instance, Send to, clipboard, shortcuts
+crates/update   vidcomp-update  the update checker and installer download
+packaging/                      installer script (Inno Setup) and build script
 ```
 
-To build the installer yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
-`python packaging/build.py`. The result is in `dist/`.
+## Licence
 
-## License
+[MIT](LICENSE). The bundled third-party software keeps its own licence:
 
-[MIT](LICENSE). The bundled third-party software below keeps its own license.
-
-## Third-party software
-
-The installer bundles [FFmpeg](https://ffmpeg.org/) (GPL v3), run as a separate program. Its license, exact
-version and source links are in the `ffmpeg` folder of the installed app. The interface uses
-[Qt for Python / PySide6](https://www.qt.io/qt-for-python) (LGPL v3).
+- **FFmpeg** (GPL v3), run as a separate program. Its licence, exact version and source links are
+  in the `ffmpeg` folder of the installed app.
+- **Rust libraries** compiled into the app (egui, wgpu, winit and others, mostly MIT / Apache-2.0)
+  are listed with their licences in `THIRD-PARTY-NOTICES.txt` in the installed app.

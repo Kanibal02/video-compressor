@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/update", "crates/queue", "crates/cli", "crates/shell", "crates/gui"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["Kanibal02"]
+repository = "https://github.com/Kanibal02/video-compressor"
+
+[workspace.dependencies]
+vidcomp-core = { path = "crates/core" }
+vidcomp-update = { path = "crates/update" }
+vidcomp-queue = { path = "crates/queue" }
+vidcomp-shell = { path = "crates/shell" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Optimised but quick to link: for day-to-day work on the GUI (`cargo run --profile fast -p vidcomp-gui`).
+# Release uses thin LTO with one codegen unit, which relinks the whole graph on every change.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+strip = false

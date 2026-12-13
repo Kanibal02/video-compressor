@@ -1,0 +1,19 @@
+[package]
+name = "vidcomp-update"
+description = "GitHub release update checker for Video Compressor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+semver = "1.0.28"
+sha2 = "0.11.3"
+# native-tls maps to SChannel on Windows: the OS certificate store and TLS stack, no
+# OpenSSL, no C toolchain and no bundled root list to go stale. ureq's default
+# "rustls" feature pulls in aws-lc-rs (a large C/asm build) and webpki-roots, and
+# gzip is pointless for a 6 KB JSON reply and an already-compressed installer.
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default"] }
