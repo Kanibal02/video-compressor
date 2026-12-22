@@ -475,6 +475,10 @@ pub fn bars_script(real: bool) -> Vec<Step> {
     s.extend(drag("ed_video", [0.54, 0.54], [0.3, 0.3], NONE));
     s.extend(playhead(10.0));
     s.extend(shot("eb_many"));
+    // The zoom's row is out of sight; the hint says so and leads there.
+    s.push(Step::ExpectShown("ed_row5", false));
+    s.extend(click("ed_more:down"));
+    s.push(Step::ExpectShown("ed_row5", true));
     s.extend(click("ed:?"));
     s.extend(shot("eb_shortcuts"));
     s.extend(key(Key::Escape));
@@ -711,6 +715,7 @@ pub fn compare_script() -> Vec<Step> {
     }
     s.extend(key(Key::Escape));
     s.extend([wait(0.3), expect("view.editor", "false")]);
+    s.extend(shot("cmp_queue"));
     s.extend(click("btn:Compress"));
     s.extend([
         Step::Until(Cond::Running, 10.0),

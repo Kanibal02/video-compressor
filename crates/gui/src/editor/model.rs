@@ -735,14 +735,9 @@ pub fn cell_label(
         bits.push("cut only".into());
     }
     if edit.is_keep_quality() {
-        // What was done is in the tooltip: with cuts there is no room for all three.
+        // Together with what was done it wouldn't fit: that is in the tooltip.
         let full = format!("{} · keep quality", bits.join(" · "));
-        let first = if bits.len() > 1 && cut_bits == 0 {
-            "effects"
-        } else {
-            &bits[0]
-        };
-        return Some((format!("{first} · keep quality"), full));
+        return Some(("keep quality".into(), full));
     }
     let full = bits.join(" · ");
     if bits.len() - cut_bits > 1 {
@@ -1201,7 +1196,7 @@ mod tests {
         assert_eq!(label(Trim::NONE, &d.edit).unwrap(), "2 cuts");
         d.add_overlay(blur(), 0.0, &info());
         let t = Trim::new(Some(1.0), None);
-        assert_eq!(label(t, &d.edit).unwrap(), "3 parts · keep quality");
+        assert_eq!(label(t, &d.edit).unwrap(), "keep quality");
         d.edit.lossless = false;
         assert_eq!(label(t, &d.edit).unwrap(), "3 parts · blur");
         let text = OverlayKind::Text {
@@ -1220,13 +1215,8 @@ mod tests {
         assert_eq!(full, "3 parts · blur · text");
         d.edit.lossless = true;
         let (short, full) = cell_label(Some(&i), t, &d.edit).unwrap();
-        assert_eq!(short, "3 parts · keep quality");
+        assert_eq!(short, "keep quality");
         assert_eq!(full, "3 parts · blur · text · keep quality");
-        d.edit.cuts.clear();
-        assert_eq!(
-            label(Trim::NONE, &d.edit).unwrap(),
-            "effects · keep quality"
-        );
         // A zoom of 1x is none.
         d.edit.zoom = vec![zoom_key_at(&[], 0.0)];
         assert!(d.stored_edit().zoom.is_empty());
