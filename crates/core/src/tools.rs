@@ -94,14 +94,14 @@ fn executable_extensions(_name: &str) -> Vec<OsString> {
 
 /// A child process to run: stdin closed, stdout and stderr piped, no console window and
 /// (optionally) below-normal priority, so encodes don't make the desktop sluggish.
-pub(crate) struct Cmd {
+pub struct Cmd {
     program: OsString,
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
     low_priority: bool,
 }
 
-pub(crate) fn command(program: impl AsRef<OsStr>, low_priority: bool) -> Cmd {
+pub fn command(program: impl AsRef<OsStr>, low_priority: bool) -> Cmd {
     Cmd {
         program: program.as_ref().to_os_string(),
         args: Vec::new(),
@@ -111,12 +111,12 @@ pub(crate) fn command(program: impl AsRef<OsStr>, low_priority: bool) -> Cmd {
 }
 
 impl Cmd {
-    pub(crate) fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Self {
         self.args.push(arg.as_ref().to_os_string());
         self
     }
 
-    pub(crate) fn args<I, S>(&mut self, args: I) -> &mut Self
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -127,7 +127,7 @@ impl Cmd {
         self
     }
 
-    pub(crate) fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
+    pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
         self.cwd = Some(dir.as_ref().to_path_buf());
         self
     }
@@ -139,7 +139,7 @@ impl Cmd {
     /// starting ffmpeg takes most of a second here, and an app killed during that time left
     /// the half-started child behind with its only thread suspended, forever (measured: 13
     /// of 40 kills in the first 3.5 s of a CLI run).
-    pub(crate) fn spawn(&self) -> io::Result<Child> {
+    pub fn spawn(&self) -> io::Result<Child> {
         if is_media_tool(&self.program) {
             keep_warm(&self.program);
         }
@@ -260,30 +260,30 @@ pub fn hold_running_marker() {
 
 /// A running child process. All methods take `&self`, so one thread can wait while another
 /// kills it.
-pub(crate) struct Child(imp::Child);
+pub struct Child(imp::Child);
 
 impl Child {
     /// The read end of the child's stdout; `None` after the first call.
-    pub(crate) fn take_stdout(&self) -> Option<impl Read + Send + 'static> {
+    pub fn take_stdout(&self) -> Option<impl Read + Send + 'static> {
         self.0.take_stdout()
     }
 
     /// The read end of the child's stderr; `None` after the first call.
-    pub(crate) fn take_stderr(&self) -> Option<impl Read + Send + 'static> {
+    pub fn take_stderr(&self) -> Option<impl Read + Send + 'static> {
         self.0.take_stderr()
     }
 
-    pub(crate) fn wait(&self) -> io::Result<ExitStatus> {
+    pub fn wait(&self) -> io::Result<ExitStatus> {
         self.0.wait()
     }
 
     /// `None` if the process is still running after `timeout`.
-    pub(crate) fn wait_timeout(&self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    pub fn wait_timeout(&self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
         self.0.wait_timeout(timeout)
     }
 
     /// Kills the process; not an error if it has already exited.
-    pub(crate) fn kill(&self) -> io::Result<()> {
+    pub fn kill(&self) -> io::Result<()> {
         self.0.kill()
     }
 }

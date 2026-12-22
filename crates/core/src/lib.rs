@@ -20,6 +20,7 @@
 mod calibration;
 mod command;
 mod config;
+mod edit;
 mod encode;
 mod encoders;
 mod error;
@@ -42,6 +43,10 @@ pub use config::{
     APP_NAME, CONFIG_VERSION, Config, config_dir, config_path, save_calibration,
     save_calibration_to,
 };
+pub use edit::{
+    BlurShape, Edit, MAX_ZOOM, MIN_SEGMENT, Overlay, OverlayKind, PosKey, Span, ZoomKey,
+    blur_radius, edited_duration, segments, view_at,
+};
 pub use encode::{CancelToken, EncodeResult, ProgressFn, encode, run_ffmpeg};
 pub use encoders::{
     Codec, ENCODERS, EncoderSpec, Family, available_encoders, cached_available_encoders,
@@ -63,6 +68,12 @@ pub use tools::{
     RUNNING_MUTEX_NAME, SETUP_MUTEX_NAME, ffmpeg_available, ffmpeg_path, ffprobe_path,
     hold_running_marker, prewarm_tools, setup_running, which,
 };
+
+/// Starting child processes the way the engine does: no console window, in the kill-on-close
+/// job, ffmpeg and ffprobe kept warm.
+pub mod process {
+    pub use crate::tools::{Child, Cmd, command};
+}
 
 /// File extensions treated as videos when adding folders.
 pub const VIDEO_EXTS: [&str; 16] = [

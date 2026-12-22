@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vidcomp_core::{
-    Action, AudioStream, EncodeResult, EncoderSpec, MediaInfo, Settings, Trim, available_encoders,
-    make_plan,
+    Action, AudioStream, Edit, EncodeResult, EncoderSpec, MediaInfo, Settings, Trim,
+    available_encoders, make_plan,
 };
 use vidcomp_queue::{JobId, JobStatus, JobView, Overall, RunSummary, StartError};
 
@@ -224,6 +224,10 @@ impl FakeQueue {
     }
 
     pub fn set_trim(&self, id: JobId, trim: Trim) -> bool {
+        self.set_edit(id, trim, None)
+    }
+
+    pub fn set_edit(&self, id: JobId, trim: Trim, edit: Option<Arc<Edit>>) -> bool {
         let mut st = self.lock();
         let s = st.settings.clone();
         let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
@@ -233,6 +237,9 @@ impl FakeQueue {
             return false;
         }
         j.trim = trim;
+        if let Some(edit) = edit {
+            j.edit = edit;
+        }
         if j.status.is_finished() {
             j.status = JobStatus::Ready;
             j.result = None;
@@ -455,6 +462,7 @@ fn view(id: JobId, path: &Arc<Path>) -> JobView {
         complexity: None,
         probing_complexity: false,
         trim: Trim::NONE,
+        edit: Arc::default(),
         plan: None,
         progress: 0.0,
         speed: None,

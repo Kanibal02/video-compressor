@@ -9,9 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use vidcomp_core::{
-    Calibration, CancelToken, EncoderSpec, MediaInfo, Plan, Settings, Trim, analyze_complexity,
-    available_encoders, cached_available_encoders, encode, make_plan, nvenc_load, output_path_for,
-    prewarm_tools, probe,
+    Calibration, CancelToken, Edit, EncoderSpec, MediaInfo, Plan, Settings, Trim,
+    analyze_complexity, available_encoders, cached_available_encoders, encode, make_plan,
+    nvenc_load, output_path_for, prewarm_tools, probe,
 };
 
 use crate::job::{Job, JobId, JobStatus, JobView};
@@ -866,6 +866,12 @@ impl Queue {
     /// failed or cancelled job back into a ready one. Returns false if the job can't be
     /// trimmed (unknown, not analysed, or owned by the run).
     pub fn set_trim(&self, id: JobId, trim: Trim) -> bool {
+        self.set_edit(id, trim, None)
+    }
+
+    /// Like [`Queue::set_trim`], and also replaces what the cut editor changed (`None` keeps
+    /// it as it is).
+    pub fn set_edit(&self, id: JobId, trim: Trim, edit: Option<Arc<Edit>>) -> bool {
         let sh = self.sh();
         let mut st = sh.lock();
         let smart_probe = st.settings.smart_probe;
@@ -876,6 +882,9 @@ impl Queue {
             return false;
         }
         job.trim = trim;
+        if let Some(edit) = edit {
+            job.edit = edit;
+        }
         job.complexity = None;
         job.probe_gen += 1;
         if job.status.is_finished() {

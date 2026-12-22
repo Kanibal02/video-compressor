@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use vidcomp_core::{
-    Action, CancelToken, EncodeResult, MediaInfo, Plan, Settings, Trim, fmt_dur, fmt_size,
+    Action, CancelToken, Edit, EncodeResult, MediaInfo, Plan, Settings, Trim, fmt_dur, fmt_size,
     make_plan,
 };
 
@@ -86,6 +86,8 @@ pub(crate) struct Job {
     /// the complexity of the new one.
     pub probe_gen: u64,
     pub trim: Trim,
+    /// What the cut editor changed besides the trim.
+    pub edit: Arc<Edit>,
     pub status: JobStatus,
     pub progress: f64,
     pub speed: Option<f64>,
@@ -117,6 +119,7 @@ impl Job {
             probes_pending: 0,
             probe_gen: 0,
             trim: Trim::NONE,
+            edit: Arc::default(),
             status: JobStatus::Analysing,
             progress: 0.0,
             speed: None,
@@ -174,6 +177,7 @@ impl Job {
             complexity: self.complexity,
             probing_complexity: self.probes_pending > 0,
             trim: self.trim,
+            edit: Arc::clone(&self.edit),
             plan: self.plan.clone(),
             progress: self.progress,
             speed: self.speed,
@@ -201,6 +205,8 @@ pub struct JobView {
     pub complexity: Option<f64>,
     pub probing_complexity: bool,
     pub trim: Trim,
+    /// What the cut editor changed besides the trim.
+    pub edit: Arc<Edit>,
     /// What will happen (idle jobs: current settings; jobs in the active run: the run's
     /// settings; finished jobs: the plan they ran with).
     pub plan: Option<Arc<Plan>>,

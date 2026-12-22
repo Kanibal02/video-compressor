@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use vidcomp_core::{Calibration, EncoderSpec, Settings, Trim};
+use vidcomp_core::{Calibration, Edit, EncoderSpec, Settings, Trim};
 use vidcomp_queue::{JobId, JobView, Overall, Queue, RunSummary, StartError};
 
 #[cfg(feature = "selftest")]
@@ -68,6 +68,10 @@ impl Backend {
 
     pub fn set_settings(&self, settings: &Settings) {
         each!(self, q => q.set_settings(settings))
+    }
+
+    pub fn set_edit(&self, id: JobId, trim: Trim, edit: Arc<Edit>) -> bool {
+        each!(self, q => q.set_edit(id, trim, Some(edit)))
     }
 
     pub fn set_trim(&self, id: JobId, trim: Trim) -> bool {

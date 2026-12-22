@@ -26,6 +26,7 @@ vidcomp-core.workspace = true
 vidcomp-queue.workspace = true
 vidcomp-update.workspace = true
 vidcomp-shell.workspace = true
+vidcomp-player.workspace = true
 serde_json.workspace = true
 
 # wgpu renderer only. egui's bundled fonts are left out: the app loads Segoe UI from Windows
