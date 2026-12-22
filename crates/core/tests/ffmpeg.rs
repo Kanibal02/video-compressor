@@ -564,3 +564,50 @@ fn edited_encode_and_cut_only() {
     assert!(err.to_string().contains("Nothing is left"), "{err}");
     assert!(part_files(tmp.path()).is_empty());
 }
+
+/// A file that starts at 2 s and whose sound outlasts the picture: "cut only" finds the
+/// right keyframe, and both passes of a joined x264 encode have the same frames.
+#[test]
+fn edits_of_a_late_start_and_longer_sound() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = tmp.path().join("late.mp4");
+    let status = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=640x360:rate=30:duration=8")
+        .args(["-f", "lavfi", "-i", "sine=duration=8.4"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "30"])
+        .args(["-c:a", "aac", "-output_ts_offset", "2"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_size: 0.6,
+        speed: 1,
+        ..Default::default()
+    };
+    let calib = Calibration::new();
+    let run = |trim: Trim, edit: &Edit, name: &str| {
+        let plan = make_edit_plan(&info, &s, None, trim, edit);
+        let out = tmp.path().join(name).to_string_lossy().into_owned();
+        let r = encode_edit(&info, &plan, &s, &out, trim, edit, &calib, None, None).unwrap();
+        probe(Path::new(&r.output)).unwrap().duration
+    };
+    let mut edit = Edit {
+        cuts: vec![Span::new(2.0, 3.0)],
+        ..Default::default()
+    };
+    let d = run(Trim::NONE, &edit, "joined.mp4");
+    assert!((d - (info.duration - 1.0)).abs() < 0.1, "{d}");
+
+    edit.cuts.clear();
+    edit.lossless = true;
+    let d = run(Trim::new(Some(1.5), None), &edit, "cut.mp4");
+    // From the keyframe at 1 s.
+    assert!((d - (info.duration - 1.0)).abs() < 0.1, "{d}");
+}

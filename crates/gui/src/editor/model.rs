@@ -24,6 +24,13 @@ pub struct Doc {
 impl Doc {
     pub fn new(info: &MediaInfo, trim: Trim, edit: &Edit) -> Self {
         let (start, end) = trim_bounds(info, trim);
+        // Back from the whole milliseconds of `stored_trim` to the frame that was meant.
+        let snap = |t: f64| {
+            let f = to_frame(t, info.fps);
+            if (f - t).abs() < 0.001 { f } else { t }
+        };
+        let end = if end < info.duration { snap(end) } else { end };
+        let start = snap(start);
         let mut edit = edit.clone();
         edit.cuts = merged(&edit.cuts);
         Self { start, end, edit }
@@ -35,6 +42,14 @@ impl Doc {
             Some(self.start).filter(|s| *s > 0.0005),
             Some(self.end).filter(|e| *e < duration - 0.0005),
         )
+    }
+
+    /// The trim to store: a plain trim goes to ffmpeg in whole milliseconds, and rounding IN
+    /// up would lose its frame (at 60 fps every third one), OUT up would add one.
+    pub fn stored_trim(&self, duration: f64) -> Trim {
+        let ms = |t: f64| (t * 1000.0 + 1e-6).floor() / 1000.0;
+        let t = self.trim(duration);
+        Trim::new(t.start.map(ms), t.end.map(ms))
     }
 
     /// The edit to store: a zoom that never zooms is dropped.
@@ -118,6 +133,8 @@ impl Doc {
     /// the video.
     pub fn add_overlay(&mut self, kind: OverlayKind, t: f64, info: &MediaInfo) -> u32 {
         let id = self.next_id();
+        // At the very end it would have no time to be seen in.
+        let t = t.min(last_frame(info.fps, info.duration));
         let (vx, vy, size) = view_at(&self.edit.zoom, t);
         let (mut x, mut y, mut w, mut h) = (0.5, 0.5, 0.0, 0.0);
         if let OverlayKind::Blur { .. } = kind {
@@ -614,6 +631,24 @@ mod tests {
     }
 
     #[test]
+    fn stored_trims_keep_the_frame() {
+        let mut i = info();
+        i.fps = 60.0;
+        let mut d = doc();
+        d.set_in(181.0 / 60.0, 60.0, 20.0);
+        d.set_out(301.0 / 60.0, 60.0, 20.0);
+        let t = d.stored_trim(20.0);
+        assert_eq!(t, Trim::new(Some(3.016), Some(5.016)));
+        // Opened again it is the same frame, and stored again the same trim.
+        let again = Doc::new(&i, t, &Edit::default());
+        assert!((again.start - d.start).abs() < 1e-9 && (again.end - d.end).abs() < 1e-9);
+        assert_eq!(again.stored_trim(20.0), t);
+        assert_eq!(doc().stored_trim(20.0), Trim::NONE);
+        let typed = Trim::new(Some(1.505), None);
+        assert_eq!(Doc::new(&i, typed, &Edit::default()).start, 1.505);
+    }
+
+    #[test]
     fn times_are_frames() {
         assert_eq!(frame_number(1.0, 60.0), 60);
         assert_eq!(to_frame(0.029, FPS), 0.02);
@@ -727,6 +762,9 @@ mod tests {
         assert_eq!(o.center_at(4.0), (0.75, 0.25));
         assert_eq!(o.span, Span::new(4.0, 20.0));
         assert!((o.w * 1920.0 - o.h * 1080.0).abs() < 1e-9);
+        let last = d.add_overlay(blur(), 20.0, &info());
+        assert!(!d.overlay(last).unwrap().span.is_empty());
+        d.edit.overlays.pop();
         let copy = d.duplicate(id).unwrap();
         assert_ne!(copy, id);
         assert_eq!(d.duplicate(99), None);

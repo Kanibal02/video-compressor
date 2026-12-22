@@ -14,7 +14,8 @@ use std::fmt::Write as _;
 
 use crate::command::{self, gpu_transpose, push, use_gpu_decode, video_filters};
 use crate::edit::{
-    BlurShape, Edit, MAX_ZOOM, Overlay, OverlayKind, Span, ZoomKey, blur_radius, view_at,
+    BlurShape, Edit, MAX_ZOOM, Overlay, OverlayKind, Span, ZoomKey, blur_radius, edited_duration,
+    view_at,
 };
 use crate::encoders::Family;
 use crate::plan::Plan;
@@ -411,6 +412,11 @@ fn frame_rate(plan: &Plan, info: &MediaInfo) -> f64 {
     fps.max(1.0)
 }
 
+/// Frames of the whole output.
+fn frame_count(segs: &[Span], fps: f64) -> u64 {
+    ((edited_duration(segs) * fps).round() as u64).max(1)
+}
+
 /// Splits the parts over at most [`MAX_INPUTS`] inputs: index ranges of `segs`.
 fn group_inputs(segs: &[Span]) -> Vec<std::ops::Range<usize>> {
     let mut gaps: Vec<(f64, usize)> = segs
@@ -650,8 +656,14 @@ pub(crate) fn build_edit_commands(
             let _ = write!(g, "[aout{j}]");
         }
         // A part that isn't a whole number of frames long leaves the next one between two
-        // frames; back to an even spacing.
-        let _ = write!(g, ";[joined]fps={rate}[vout]");
+        // frames; back to an even spacing. Then a fixed number of frames: sound that outlasts
+        // the picture adds some at the end, but not to the first of two passes, which has no
+        // sound, and x264 fails when the second pass has more frames than the first.
+        let _ = write!(
+            g,
+            ";[joined]fps={rate},tpad=stop=-1:stop_mode=clone,trim=end_frame={}[vout]",
+            frame_count(segs, frame_rate(plan, info))
+        );
         g
     };
 
