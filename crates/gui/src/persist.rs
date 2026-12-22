@@ -2,6 +2,7 @@
 //! and a background saver so the UI thread never waits for the disk (saves are atomic and
 //! fsync'd by vidcomp-core, which can take tens of milliseconds).
 
+use crate::editor::{Prefs, RECENT_FONTS, TIMELINE_STRIP};
 use serde_json::{Map, Value, json};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -14,6 +15,10 @@ pub mod keys {
     /// The cut editor's preview volume (0 to 1), and whether it is muted.
     pub const PREVIEW_VOLUME: &str = "preview_volume";
     pub const PREVIEW_MUTED: &str = "preview_muted";
+    /// Height of the editor's timeline (its thumbnail strip) in points.
+    pub const TIMELINE: &str = "editor_timeline";
+    /// Names of the fonts last used for texts, the latest first.
+    pub const RECENT_FONTS: &str = "recent_fonts";
     pub const LAST_DIR: &str = "last_dir";
     pub const WINDOW: &str = "window";
     pub const SETTINGS_WIDTH: &str = "settings_width";
@@ -79,22 +84,36 @@ impl UiState {
         self.bool(keys::OPEN_FOLDER, false)
     }
 
-    /// The preview's volume as last set; `None` leaves the player's own default (half).
-    pub fn preview_volume(&self) -> Option<f32> {
-        let v = self.map.get(keys::PREVIEW_VOLUME)?.as_f64()?;
-        (0.0..=1.0).contains(&v).then_some(v as f32)
+    /// What the editor remembers; missing or mistyped values keep their defaults.
+    pub fn editor(&self) -> Prefs {
+        let number = |key: &str| self.map.get(key).and_then(Value::as_f64);
+        let fonts = self.map.get(keys::RECENT_FONTS).and_then(Value::as_array);
+        Prefs {
+            volume: number(keys::PREVIEW_VOLUME)
+                .filter(|v| (0.0..=1.0).contains(v))
+                .map(|v| v as f32),
+            muted: self.bool(keys::PREVIEW_MUTED, false),
+            // The timeline itself keeps it within its limits.
+            strip: number(keys::TIMELINE).map_or(TIMELINE_STRIP, |v| v as f32),
+            recent_fonts: fonts
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(RECENT_FONTS)
+                .map(str::to_owned)
+                .collect(),
+        }
     }
 
-    pub fn preview_muted(&self) -> bool {
-        self.bool(keys::PREVIEW_MUTED, false)
-    }
-
-    pub fn set_preview_sound(&mut self, volume: f32, muted: bool) {
-        self.map.insert(
-            keys::PREVIEW_VOLUME.into(),
-            json!((f64::from(volume) * 100.0).round() / 100.0),
-        );
-        self.set_bool(keys::PREVIEW_MUTED, muted);
+    pub fn set_editor(&mut self, p: &Prefs) {
+        let hundredths = |v: f32| json!((f64::from(v) * 100.0).round() / 100.0);
+        if let Some(v) = p.volume {
+            self.map.insert(keys::PREVIEW_VOLUME.into(), hundredths(v));
+        }
+        self.set_bool(keys::PREVIEW_MUTED, p.muted);
+        self.map.insert(keys::TIMELINE.into(), hundredths(p.strip));
+        self.map
+            .insert(keys::RECENT_FONTS.into(), json!(p.recent_fonts));
     }
 
     /// Width of the settings panel in points.
@@ -384,12 +403,36 @@ mod tests {
         assert_eq!(ui.settings_width(), Some(512.3));
         assert!(ui.play_sound());
         ui.set_bool(keys::PLAY_SOUND, false);
-        assert_eq!((ui.preview_volume(), ui.preview_muted()), (None, false));
-        ui.set_preview_sound(0.3, true);
-        assert_eq!((ui.preview_volume(), ui.preview_muted()), (Some(0.3), true));
+        assert!(!ui.play_sound());
+    }
+
+    #[test]
+    fn editor_prefs_round_trip_and_defaults() {
+        let mut ui = UiState::default();
+        let d = Prefs {
+            volume: None,
+            muted: false,
+            strip: TIMELINE_STRIP,
+            recent_fonts: Vec::new(),
+        };
+        assert_eq!(ui.editor(), d);
+        let p = Prefs {
+            volume: Some(0.3),
+            muted: true,
+            strip: 141.0,
+            recent_fonts: vec!["Impact".into(), "Arial".into()],
+        };
+        ui.set_editor(&p);
+        assert_eq!(ui.editor(), p);
         // A hand-edited file never makes it louder than full.
         ui.map.insert(keys::PREVIEW_VOLUME.into(), json!(9));
-        assert_eq!(ui.preview_volume(), None);
-        assert!(!ui.play_sound());
+        ui.map.insert(keys::TIMELINE.into(), json!("big"));
+        ui.map.insert(
+            keys::RECENT_FONTS.into(),
+            json!([1, "a", "b", "c", "d", "e"]),
+        );
+        let e = ui.editor();
+        assert_eq!((e.volume, e.strip), (None, TIMELINE_STRIP));
+        assert_eq!(e.recent_fonts, ["a", "b", "c", "d"]);
     }
 }

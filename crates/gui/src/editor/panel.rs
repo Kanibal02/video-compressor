@@ -2,11 +2,11 @@
 //! effects, and the selected one's properties.
 
 use super::model::{self, Snap, fmt_len, fmt_time, overlay_name, set_key, zoom_key_at};
-use super::{Editor, Item, full_width};
+use super::{Editor, Item, SPLIT_HINT, full_width};
 use crate::theme;
 use crate::widgets::{Segment, card, check, hint, segmented, tip};
 use egui::{Align, Button, Color32, RichText, Sense, Slider, Stroke, TextEdit, vec2};
-use vidcomp_core::{BlurShape, MAX_ZOOM, OverlayKind, PosKey, Span, ZoomKey, blur_radius};
+use vidcomp_core::{BlurShape, MAX_ZOOM, OverlayKind, PosKey, Span, blur_radius};
 use vidcomp_player::Seek;
 
 const SWATCHES: [[u8; 3]; 6] = [
@@ -291,12 +291,9 @@ impl Editor {
             if button(ui, label, "Zoom into a part of the picture") {
                 self.player.pause();
                 if !on {
-                    self.doc.edit.zoom = vec![ZoomKey {
-                        t,
-                        zoom: 2.0,
-                        x: 0.5,
-                        y: 0.5,
-                    }];
+                    self.doc.add_zoom(t, &self.info);
+                    // On to where it has zoomed in: at its very start nothing shows yet.
+                    self.seek(t + self.doc.edit.zoom_ease_in, Seek::Exact);
                 }
                 self.selection.select(Some(Item::Zoom));
             }
@@ -329,11 +326,10 @@ impl Editor {
             if r.clicked() {
                 self.selection.select(Some(item));
                 // Go to where it can be seen.
-                if let Item::Overlay(id) = item
-                    && let Some(o) = self.doc.overlay(id)
-                    && !o.span.contains(t)
+                if let Some(span) = self.doc.span(item, self.info.duration)
+                    && !span.contains(t)
                 {
-                    let start = o.span.start;
+                    let start = span.start + self.doc.fades(item).0;
                     self.player.pause();
                     self.seek(start, Seek::Exact);
                 }
@@ -350,6 +346,7 @@ impl Editor {
         let Some(o) = self.doc.overlay_mut(id) else {
             return;
         };
+        let fonts = &mut self.fonts;
         match &mut o.kind {
             OverlayKind::Blur { shape, strength } => {
                 let picked = ui.horizontal(|ui| {
@@ -389,6 +386,7 @@ impl Editor {
                 color,
                 bold,
                 background,
+                font,
             } => {
                 let r = ui.add(
                     TextEdit::multiline(text)
@@ -409,6 +407,10 @@ impl Editor {
                         )));
                     state.store(ui.ctx(), r.id);
                 }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Font").color(theme::MUTED));
+                    fonts.picker(ui, font);
+                });
                 slider(ui, "Size", size, 0.02..=0.4, |v| {
                     format!("{:.0}%", v * 100.0)
                 })
@@ -431,33 +433,76 @@ impl Editor {
                 });
             }
         }
-        self.visible(ui, id);
-        self.movement(ui, Item::Overlay(id));
+        let item = Item::Overlay(id);
+        if let Some(o) = self.doc.overlay_mut(id) {
+            let r = slider(ui, "Opacity", &mut o.opacity, 0.0..=1.0, |v| {
+                format!("{:.0}%", v * 100.0)
+            });
+            crate::probe_ui!(ui, r, "ed_opacity");
+            r.on_hover_text("How much of it shows: 100% fully, 0% not at all");
+        }
+        self.visible(ui, item);
+        self.fade_sliders(ui, item, ["Fade in", "Fade out"]);
+        self.movement(ui, item);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let half = vec2((ui.available_width() - 6.0) / 2.0, 28.0);
+            let third = vec2((ui.available_width() - 12.0) / 3.0, 28.0);
             ui.spacing_mut().item_spacing.x = 6.0;
-            if ui.add_sized(half, Button::new("Duplicate")).clicked()
-                && let Some(copy) = self.doc.duplicate(id)
-            {
-                if self.keyed.on(&self.doc, Item::Overlay(id)) {
-                    self.keyed.0.insert(Item::Overlay(copy));
-                }
-                self.selection.select(Some(Item::Overlay(copy)));
+            ui.spacing_mut().button_padding.x = 2.0;
+            let button = |ui: &mut egui::Ui, text: &str, hint: &str| {
+                let r = ui.add_sized(third, Button::new(text));
+                crate::probe_ui!(ui, r, "ed_do:{text}");
+                r.on_hover_text(hint).clicked()
+            };
+            if button(ui, "Duplicate", "Make a copy of this effect (Ctrl+D)") {
+                self.duplicate_selected();
             }
-            if ui
-                .add_sized(half, Button::new("Delete"))
-                .on_hover_text("Remove this effect (Delete)")
-                .clicked()
-            {
-                self.remove_item(Item::Overlay(id));
+            if button(ui, "Split", SPLIT_HINT) {
+                self.split_selected();
+            }
+            if button(ui, "Delete", "Remove this effect (Delete)") {
+                self.remove_item(item);
             }
         });
     }
 
+    /// How long an effect takes to appear and to disappear.
+    fn fade_sliders(&mut self, ui: &mut egui::Ui, item: Item, names: [&str; 2]) {
+        let Some(span) = self.doc.span(item, self.info.duration) else {
+            return;
+        };
+        let (mut a, mut b) = self.doc.fades(item);
+        let before = (a, b);
+        // Long effects don't need fades as long as they are: 5 s keeps the slider usable. A
+        // longer one, dragged on the timeline, stays.
+        let most = |v: f64, other: f64| (span.len() - other).max(0.0).min(v.max(5.0));
+        let show = |v: f64| {
+            if v < 0.005 {
+                "off".to_owned()
+            } else {
+                format!("{v:.2} s")
+            }
+        };
+        ui.add_space(2.0);
+        let (max_a, max_b) = (most(a, b), most(b, a));
+        for (name, v, max) in [(names[0], &mut a, max_a), (names[1], &mut b, max_b)] {
+            let r = slider(ui, name, v, 0.0..=max.max(0.01), show);
+            crate::probe_ui!(ui, r, "ed_fade:{name}");
+            if r.changed() {
+                *v = ((*v * 20.0).round() / 20.0).min(max);
+            }
+            r.on_hover_text("Or drag the dot at the top corner of its bar on the timeline");
+        }
+        if (a, b) != before {
+            // Only a zoom with a time of its own has eases.
+            self.doc.set_span(item, span);
+            self.doc.set_fades(item, (a, b));
+        }
+    }
+
     /// From when to when an effect is visible.
-    fn visible(&mut self, ui: &mut egui::Ui, id: u32) {
-        let Some(span) = self.doc.overlay(id).map(|o| o.span) else {
+    fn visible(&mut self, ui: &mut egui::Ui, item: Item) {
+        let Some(span) = self.doc.span(item, self.info.duration) else {
             return;
         };
         let (now, min) = (self.mark(), model::frame(self.fps));
@@ -499,16 +544,17 @@ impl Editor {
         if new != span {
             if new.end - new.start < min * 0.5 {
                 self.say("It would never be visible: \"From\" has to be before \"To\".");
-            } else if let Some(o) = self.doc.overlay_mut(id) {
-                o.span = new;
+            } else {
+                self.doc.set_span(item, new);
             }
         }
         if !new.contains(now) {
-            ui.label(
-                RichText::new("Not visible at the playhead")
-                    .size(theme::SMALL)
-                    .color(theme::WARN),
-            );
+            let text = if item == Item::Zoom {
+                "No zoom at the playhead"
+            } else {
+                "Not visible at the playhead"
+            };
+            ui.label(RichText::new(text).size(theme::SMALL).color(theme::WARN));
         }
     }
 
@@ -654,12 +700,14 @@ impl Editor {
             ui,
             "Drag the picture to choose what is shown; the mouse wheel zooms too.",
         );
+        self.visible(ui, Item::Zoom);
+        self.fade_sliders(ui, Item::Zoom, ["Ease in", "Ease out"]);
         self.movement(ui, Item::Zoom);
         if self.keyed.on(&self.doc, Item::Zoom) {
             hint(
                 ui,
-                "To zoom in later, set a key at 1x where the zoom should begin, and one \
-                 with the zoom a little after it.",
+                "Keys change the zoom on the way. When it starts and ends is its bar on the \
+                 timeline.",
             );
         }
         ui.add_space(4.0);

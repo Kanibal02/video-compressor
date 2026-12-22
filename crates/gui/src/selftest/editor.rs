@@ -5,6 +5,10 @@
 //! IN and OUT, a cut with X, one with Shift+drag, undo and redo, blur, text, zoom, keyframes,
 //! playing, the question before discarding, and what "Done" stored. `editor_real` then
 //! compresses it.
+//!
+//! `editor_bars` and `editor_bars_real`: the ways into the editor, the timeline's height,
+//! scrubbing on the ruler, dragging bars, their ends and fades, snapping, opacity, fonts, and
+//! splitting, duplicating and copying effects.
 
 use super::{CTRL, Cmd, Cond, NONE, Step, click, double_click, right_click, shot};
 use egui::{Key, Modifiers};
@@ -222,7 +226,7 @@ pub fn editor_script(real: bool) -> Vec<Step> {
     s.extend(shot("ed_queue"));
     // Opening it again from the menu and leaving without a change asks nothing.
     s.extend(right_click("row0"));
-    s.extend(click("menu:Cut / edit..."));
+    s.extend(click("menu:Edit (cut, blur, text, zoom)..."));
     s.extend([
         wait(0.5),
         expect("editor.cuts", "2"),
@@ -254,6 +258,183 @@ pub fn editor_script(real: bool) -> Vec<Step> {
         ]);
         s.extend(shot("ed_compressed"));
     }
+    s.extend([
+        Step::Do(Cmd::RequestClose),
+        wait(5.0),
+        Step::Do(Cmd::Fail("the window did not close".into())),
+    ]);
+    s
+}
+
+/// Heights of the first and second effect's row as fractions of the default strip.
+const ROW0: f32 = 1.13;
+const ROW1: f32 = 1.43;
+
+/// Drags on the timeline from one second to another, at this height of the strip.
+fn drag_time(from: f32, to: f32, y: f32) -> Vec<Step> {
+    drag("ed_strip", [from / 20.0, y], [to / 20.0, y], NONE)
+}
+
+pub fn bars_script(real: bool) -> Vec<Step> {
+    let mut s = vec![wait(1.0)];
+    s.extend(shot("eb_empty"));
+    if real {
+        s.extend([
+            Step::Do(Cmd::AddFiles),
+            Step::Until(Cond::AllReady, 60.0),
+            wait(0.5),
+        ]);
+    } else {
+        s.extend([Step::Do(Cmd::LoadFake(12)), wait(1.0)]);
+    }
+    // Two visible ways in: the toolbar's button for the selected row, the row's own button.
+    s.push(Step::ExpectEnabled("btn:Edit video", false));
+    s.extend(click("row0"));
+    s.push(Step::ExpectEnabled("btn:Edit video", true));
+    s.extend(shot("eb_queue"));
+    s.extend(click("btn:Edit video"));
+    s.extend([wait(0.3), expect("view.editor", "true")]);
+    s.extend(key(Key::Escape));
+    s.push(expect("view.editor", "false"));
+    s.extend(click("trim0"));
+    s.extend([wait(1.5), expect("view.editor", "true")]);
+
+    // The divider: up makes the timeline larger, a double-click brings the default back.
+    s.push(expect("editor.strip", "90.0"));
+    s.extend(drag("ed_divider", [0.5, 0.5], [0.5, -1.5], NONE));
+    s.push(Step::Do(Cmd::Expect("editor.strip", "90.0", false)));
+    s.push(Step::Do(Cmd::Expect("ui.editor_timeline", "90.0", false)));
+    s.extend(shot("eb_tall"));
+    s.extend(double_click("ed_divider"));
+    s.extend([
+        expect("editor.strip", "90.0"),
+        expect("ui.editor_timeline", "90.0"),
+    ]);
+
+    // Dragging on the ruler scrubs.
+    s.extend(drag("ed_ruler", [0.1, 0.4], [0.6, 0.4], NONE));
+    s.push(expect("editor.time", "\"0:12.000\""));
+
+    // A blur from 4 s on: its left end to 6 s, its right end to 14 s, all of it by a second.
+    s.extend(playhead(4.0));
+    s.extend(click("ed:+ Blur box"));
+    s.push(expect("editor./overlays/0/span/start", "4.0"));
+    s.extend(drag_time(4.0, 6.0, ROW0));
+    s.push(expect("editor./overlays/0/span/start", "6.0"));
+    s.extend(drag_time(20.0, 14.0, ROW0));
+    s.push(expect("editor./overlays/0/span/end", "14.0"));
+    s.extend(drag_time(10.0, 11.0, ROW0));
+    s.extend([
+        expect("editor./overlays/0/span/start", "7.0"),
+        expect("editor./overlays/0/span/end", "15.0"),
+        expect("editor./overlays/0/keys/0/t", "5.0"),
+        // The playhead stood still.
+        expect("editor.time", "\"0:04.000\""),
+    ]);
+    // Near the playhead an end snaps to it.
+    s.extend(playhead(9.0));
+    s.extend(drag_time(7.0, 8.95, ROW0));
+    s.push(expect("editor./overlays/0/span/start", "9.0"));
+    s.extend([Step::KeyTap(Key::Z, CTRL), wait(0.2)]);
+    s.push(expect("editor./overlays/0/span/start", "7.0"));
+
+    // Fades by their handles, opacity in the panel.
+    for (handle, to) in [("ed_fade_in", 9.0), ("ed_fade_out", 13.0)] {
+        s.extend([
+            Step::MoveAt(handle, [0.5, 0.5]),
+            wait(0.1),
+            Step::ButtonAtWith(handle, [0.5, 0.5], NONE, true),
+            wait(0.05),
+            Step::MoveAt("ed_strip", [to / 20.0, ROW0]),
+            wait(0.1),
+            Step::ButtonAtWith("ed_strip", [to / 20.0, ROW0], NONE, false),
+            wait(0.2),
+        ]);
+    }
+    s.extend([
+        Step::Do(Cmd::Expect("editor./overlays/0/fade_in", "0.0", false)),
+        Step::Do(Cmd::Expect("editor./overlays/0/fade_out", "0.0", false)),
+        Step::ButtonAt("ed_opacity", 0.5, true),
+        wait(0.1),
+        Step::ButtonAt("ed_opacity", 0.5, false),
+        wait(0.2),
+        expect("editor./overlays/0/opacity", "0.5"),
+    ]);
+    s.extend(playhead(10.0));
+    s.extend(shot("eb_fades"));
+
+    // A zoom from the very start: its left end is still easy to take.
+    s.extend(key(Key::Home));
+    s.extend(click("ed:+ Zoom"));
+    s.extend([
+        expect("editor./zoom_span/start", "0.0"),
+        expect("editor./zoom_ease_in", "0.5"),
+        expect("editor.time", "\"0:00.500\""),
+    ]);
+    s.extend(drag("ed_strip", [-0.004, ROW1], [0.246, ROW1], NONE));
+    s.push(expect("editor./zoom_span/start", "5.0"));
+    s.extend(playhead(10.0));
+    s.extend(shot("eb_zoom"));
+
+    // A text in another font.
+    s.extend(click("ed:+ Text"));
+    s.extend([wait(0.2), Step::Text("Hamburg fonts"), wait(0.2)]);
+    s.extend(click("ed_font"));
+    s.push(wait(2.5));
+    s.extend(shot("eb_fonts"));
+    s.extend([Step::Text("impact"), wait(0.8)]);
+    s.extend(key(Key::Enter));
+    s.extend([
+        wait(0.5),
+        expect("editor.font", "\"Impact\""),
+        expect("ui.recent_fonts", "[\"Impact\"]"),
+        expect("view.editor", "true"),
+    ]);
+    s.extend(shot("eb_impact"));
+
+    // Copies: Ctrl+D, S at the playhead, Ctrl+C and Ctrl+V.
+    s.extend(click("ed_video"));
+    s.extend([Step::KeyTap(Key::D, CTRL), wait(0.2)]);
+    s.push(expect("editor.overlays", "3"));
+    s.extend(playhead(16.0));
+    s.extend(key(Key::S));
+    s.extend([
+        expect("editor.overlays", "4"),
+        expect("editor./overlays/2/span/end", "16.0"),
+        expect("editor./overlays/3/span/start", "16.0"),
+        Step::Copy,
+        wait(0.2),
+    ]);
+    s.extend(playhead(2.0));
+    s.extend([
+        Step::Paste,
+        wait(0.2),
+        expect("editor.overlays", "5"),
+        expect("editor./overlays/4/span/start", "2.0"),
+        expect("editor./overlays/4/span/end", "6.0"),
+    ]);
+    s.extend(click("ed_keyframes"));
+    s.extend(playhead(4.0));
+    s.extend(drag("ed_video", [0.54, 0.54], [0.3, 0.3], NONE));
+    s.extend(playhead(10.0));
+    s.extend(shot("eb_many"));
+    s.extend(click("ed:?"));
+    s.extend(shot("eb_shortcuts"));
+    s.extend(key(Key::Escape));
+    s.push(expect("view.editor", "true"));
+    // The tooltip stays off the timeline.
+    s.extend([Step::Move("ed:cut"), wait(1.5)]);
+    s.extend(shot("eb_tip"));
+
+    s.extend(click("ed:Done"));
+    s.extend([
+        wait(0.5),
+        expect("view.editor", "false"),
+        expect("edit:/overlays/0/opacity", "0.5"),
+        expect("edit:/overlays/1/font/family", "\"Impact\""),
+        expect("edit:/zoom_span/start", "5.0"),
+    ]);
+    s.extend(shot("eb_done"));
     s.extend([
         Step::Do(Cmd::RequestClose),
         wait(5.0),

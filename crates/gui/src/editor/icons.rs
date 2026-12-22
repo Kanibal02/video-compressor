@@ -1,4 +1,4 @@
-//! The transport row's icons, drawn with the painter (the UI font has none of them).
+//! The editor's icons, drawn with the painter (the UI font has none of them).
 
 use crate::theme;
 use egui::{Color32, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -13,6 +13,8 @@ pub enum Icon {
     ToEnd,
     Sound,
     Muted,
+    /// A pair of scissors, 14 points wide.
+    Scissors,
 }
 
 /// A square button with an icon; true when clicked.
@@ -25,7 +27,7 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, hint: &str) -> bool {
     draw(ui.painter(), icon, rect.center(), color);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
     crate::probe_ui!(ui, r, "ed:{icon:?}");
-    r.on_hover_text(hint).clicked()
+    super::tip_above(r, hint).clicked()
 }
 
 fn triangle(p: &Painter, tip: Pos2, base: f32, half: f32, color: Color32) {
@@ -44,7 +46,7 @@ fn bar(p: &Painter, c: Pos2, w: f32, h: f32, color: Color32) {
     p.rect_filled(Rect::from_center_size(c, vec2(w, h)), 0.5, color);
 }
 
-fn draw(p: &Painter, icon: Icon, c: Pos2, color: Color32) {
+pub fn draw(p: &Painter, icon: Icon, c: Pos2, color: Color32) {
     match icon {
         Icon::Play => triangle(p, c + vec2(7.0, 0.0), -12.0, 7.0, color),
         Icon::Pause => {
@@ -68,6 +70,18 @@ fn draw(p: &Painter, icon: Icon, c: Pos2, color: Color32) {
             bar(p, c + vec2(7.0, 0.0), 2.0, 12.0, color);
             triangle(p, c + vec2(5.0, 0.0), -6.0, 5.5, color);
             triangle(p, c - vec2(1.0, 0.0), -6.0, 5.5, color);
+        }
+        Icon::Scissors => {
+            let line = Stroke::new(1.4, color);
+            for side in [-1.0, 1.0] {
+                // A ring, and the blade that goes on from it across the other one.
+                let ring = c + vec2(-4.5, 3.3 * side);
+                p.circle_stroke(ring, 2.2, line);
+                p.line_segment(
+                    [ring + vec2(1.9, -1.2 * side), c + vec2(6.5, -3.9 * side)],
+                    line,
+                );
+            }
         }
         Icon::Sound | Icon::Muted => {
             let c = c - vec2(3.0, 0.0);

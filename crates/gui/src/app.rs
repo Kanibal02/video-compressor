@@ -637,15 +637,12 @@ impl App {
             QueueAction::Reveal(p) => platform::reveal(&p),
             QueueAction::Open(p) => platform::open(&p),
             QueueAction::Edit(id) => {
-                let (volume, muted) = (
-                    self.ui_state.preview_volume(),
-                    self.ui_state.preview_muted(),
-                );
+                let prefs = self.ui_state.editor();
                 self.editor = self
                     .rows
                     .iter()
                     .find(|j| j.id == id)
-                    .and_then(|j| Editor::open(&self.ctx, j, volume, muted));
+                    .and_then(|j| Editor::open(&self.ctx, j, prefs));
             }
         }
     }
@@ -952,15 +949,15 @@ impl App {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let before = editor.sound();
+        let before = editor.prefs();
         let outcome = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| editor.show(ui, blocked))
             .inner;
         let quitting = editor.quitting();
-        let (volume, muted) = editor.sound();
-        if before != (volume, muted) {
-            self.ui_state.set_preview_sound(volume, muted);
+        let prefs = editor.prefs();
+        if before != prefs {
+            self.ui_state.set_editor(&prefs);
             self.ui_changed();
         }
         match outcome {

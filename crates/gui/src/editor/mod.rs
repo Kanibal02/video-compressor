@@ -4,34 +4,71 @@
 
 mod blur;
 mod canvas;
+mod fonts;
 mod icons;
 mod model;
 mod panel;
 mod timeline;
 
+pub use fonts::RECENT as RECENT_FONTS;
 pub use model::cell_label;
+pub use timeline::STRIP as TIMELINE_STRIP;
 
 use crate::queue_view::elide_middle;
 use crate::theme;
 use crate::widgets::{DialogButton, MessageDialog, message_dialog, primary_button, tip};
-use canvas::{Canvas, Scene, pill};
+use canvas::{Canvas, Families, Scene, pill};
 use egui::{
-    Align, Align2, Button, FontId, Key, Layout, Modifiers, Rect, RichText, Slider, UiBuilder, Vec2,
-    pos2, vec2,
+    Align, Align2, Button, FontId, Key, Layout, Modifiers, Rect, RectAlign, Response, RichText,
+    Slider, Tooltip, UiBuilder, Vec2, pos2, vec2,
 };
+use fonts::TextFonts;
 use icons::{Icon, icon_button};
 use model::{Busy, Doc, History, Snap, fmt_time};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use timeline::{Timeline, Track};
-use vidcomp_core::{Edit, MediaInfo, Span, Trim, edited_duration};
+use vidcomp_core::{Edit, MediaInfo, Overlay, OverlayKind, Span, Trim, edited_duration};
 use vidcomp_player::{Player, Seek};
 use vidcomp_queue::{JobId, JobView};
 
 const TOP: f32 = 48.0;
 const TRANSPORT: f32 = 44.0;
 const PANEL: f32 = 268.0;
+/// The picture keeps at least this height, however large the timeline is wanted.
+const PICTURE_MIN: f32 = 170.0;
+/// Seconds the pointer has to rest before a tooltip near the timeline shows.
+const TIP_DELAY: f32 = 0.8;
+const SPLIT_HINT: &str = "Cut this effect in two at the playhead (S)";
+/// What the "?" button lists.
+const SHORTCUTS: [(&str, &str); 19] = [
+    ("Space", "Play or pause"),
+    ("Left / Right", "One frame back / on"),
+    ("Shift + Left / Right", "One second back / on"),
+    ("Up / Down", "Previous / next cut, end or key"),
+    ("Home / End", "Start / end of the video"),
+    ("I / O", "Start / end the video at the playhead"),
+    ("X", "Cut a piece out: at its start, then at its end"),
+    ("Shift + drag on the pictures", "Cut that piece out"),
+    ("S", "Split the selected effect at the playhead"),
+    ("Ctrl + D", "Duplicate the selected effect"),
+    (
+        "Ctrl + C / Ctrl + V",
+        "Copy an effect / paste it at the playhead",
+    ),
+    ("Delete", "Remove the selected effect or key, restore a cut"),
+    ("Ctrl + Z / Ctrl + Y", "Undo / redo"),
+    ("Mouse wheel", "Zoom the timeline"),
+    ("Shift + wheel, middle button", "Move along the timeline"),
+    ("Alt while dragging a bar", "Don't snap to other things"),
+    (
+        "Double-click on the divider",
+        "Timeline back to its usual size",
+    ),
+    ("Wheel on the picture", "Zoom, while the zoom is selected"),
+    ("Esc", "Close without keeping the changes"),
+];
 /// How long a message stays on the picture.
 const NOTICE: Duration = Duration::from_secs(4);
 
@@ -111,6 +148,18 @@ impl Keyed {
     }
 }
 
+/// What the editor remembers from one video to the next.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prefs {
+    /// The preview's volume; `None` is the player's default.
+    pub volume: Option<f32>,
+    pub muted: bool,
+    /// Height of the timeline's thumbnail strip in points.
+    pub strip: f32,
+    /// Fonts last used for texts, the latest first.
+    pub recent_fonts: Vec<String>,
+}
+
 /// How the editor was left.
 pub enum Outcome {
     /// Nothing to store.
@@ -133,6 +182,9 @@ pub struct Editor {
     pending: Option<f64>,
     timeline: Timeline,
     canvas: Canvas,
+    fonts: TextFonts,
+    /// What Ctrl+C took, and whether its keyframes were on.
+    copied: Option<(Overlay, bool)>,
     volume: f32,
     muted: bool,
     notice: Option<(String, Instant)>,
@@ -151,13 +203,7 @@ pub struct Editor {
 
 impl Editor {
     /// `None` when the job can't be edited (not analysed, or being compressed).
-    /// `volume` and `muted` as last used (`None`: the player's default).
-    pub fn open(
-        ctx: &egui::Context,
-        job: &JobView,
-        volume: Option<f32>,
-        muted: bool,
-    ) -> Option<Self> {
+    pub fn open(ctx: &egui::Context, job: &JobView, prefs: Prefs) -> Option<Self> {
         let info = Arc::clone(job.info.as_ref()?);
         if !job.can_trim() {
             return None;
@@ -173,14 +219,15 @@ impl Editor {
             Arc::new(move || c.request_repaint()),
         );
         player.seek(doc.start, Seek::Exact);
-        let volume = volume.unwrap_or_else(|| player.volume());
+        let volume = prefs.volume.unwrap_or_else(|| player.volume());
+        let muted = prefs.muted;
         player.set_volume(if muted { 0.0 } else { volume });
         log::info!("editor: opened");
         Some(Self {
             id: job.id,
             name: job.name.to_string(),
             fps: if info.fps > 0.0 { info.fps } else { 30.0 },
-            timeline: Timeline::new(info.duration),
+            timeline: Timeline::new(info.duration, prefs.strip),
             info,
             volume,
             player,
@@ -191,6 +238,8 @@ impl Editor {
             keyed: Keyed::default(),
             pending: None,
             canvas: Canvas::default(),
+            fonts: TextFonts::new(ctx, prefs.recent_fonts),
+            copied: None,
             muted,
             notice: None,
             confirm: None,
@@ -203,9 +252,14 @@ impl Editor {
         })
     }
 
-    /// The volume slider and the mute button, to be remembered.
-    pub fn sound(&self) -> (f32, bool) {
-        (self.volume, self.muted)
+    /// To be remembered for the next time.
+    pub fn prefs(&self) -> Prefs {
+        Prefs {
+            volume: Some(self.volume),
+            muted: self.muted,
+            strip: self.timeline.strip(),
+            recent_fonts: self.fonts.recent().to_vec(),
+        }
     }
 
     fn now(&self) -> f64 {
@@ -328,12 +382,81 @@ impl Editor {
     }
 
     fn remove_item(&mut self, item: Item) {
-        match item {
-            Item::Overlay(id) => self.doc.edit.overlays.retain(|o| o.id != id),
-            Item::Zoom => self.doc.edit.zoom.clear(),
-        }
+        self.doc.remove_item(item);
         self.keyed.0.remove(&item);
         self.selection.select(None);
+    }
+
+    /// The selected blur or text; without one it says what to do.
+    fn selected_overlay(&mut self) -> Option<u32> {
+        match self.selection.item() {
+            Some(Item::Overlay(id)) => Some(id),
+            Some(Item::Zoom) => {
+                self.say("There is only one zoom. Use its keyframes to change it on the way.");
+                None
+            }
+            None => {
+                self.say("Select a blur or a text first: click it or its bar.");
+                None
+            }
+        }
+    }
+
+    /// Selects a new copy, with the keyframes switch as it was on the original.
+    fn select_copy(&mut self, id: u32, keyed: bool) {
+        if keyed {
+            self.keyed.0.insert(Item::Overlay(id));
+        }
+        self.selection.select(Some(Item::Overlay(id)));
+    }
+
+    fn duplicate_selected(&mut self) {
+        if let Some(id) = self.selected_overlay()
+            && let Some(copy) = self.doc.duplicate(id)
+        {
+            self.select_copy(copy, self.keyed.on(&self.doc, Item::Overlay(id)));
+        }
+    }
+
+    fn split_selected(&mut self) {
+        let Some(id) = self.selected_overlay() else {
+            return;
+        };
+        let keyed = self.keyed.on(&self.doc, Item::Overlay(id));
+        match self.doc.split(id, self.mark(), self.fps) {
+            Some(second) => {
+                if keyed {
+                    self.keyed.0.insert(Item::Overlay(id));
+                }
+                self.select_copy(second, keyed);
+            }
+            None => self.say("Move the playhead onto the effect's bar to split it there."),
+        }
+    }
+
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.selected_overlay()
+            && let Some(o) = self.doc.overlay(id)
+        {
+            let name = model::overlay_name(o);
+            self.copied = Some((o.clone(), self.keyed.on(&self.doc, Item::Overlay(id))));
+            // Ctrl+V only arrives when there is something on the clipboard. (Not in tests:
+            // the clipboard belongs to whoever uses the PC.)
+            if !crate::platform::is_dry_run() {
+                ctx.copy_text(name.clone());
+            }
+            self.say(format!(
+                "Copied \"{name}\". Ctrl+V puts it at the playhead."
+            ));
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some((o, keyed)) = self.copied.clone() else {
+            return;
+        };
+        let id = self.doc.paste(&o, self.mark(), &self.info);
+        self.select_copy(id, keyed);
     }
 
     /// The last key stays: an effect always has a position.
@@ -449,8 +572,28 @@ impl Editor {
         if hit(Modifiers::COMMAND, Key::Z) {
             self.undo(false);
         }
+        if hit(Modifiers::COMMAND, Key::D) {
+            self.duplicate_selected();
+        }
+        // The window turns Ctrl+C and Ctrl+V into these.
+        let (copy, paste) = ui.input(|i| {
+            let has = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+            (
+                has(|e| matches!(e, egui::Event::Copy)),
+                has(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))),
+            )
+        });
+        if copy {
+            self.copy_selected(ui.ctx());
+        }
+        if paste {
+            self.paste();
+        }
         if ui.input(|i| i.modifiers.command) {
             return None;
+        }
+        if hit(NONE, Key::S) {
+            self.split_selected();
         }
         if hit(NONE, Key::Space) {
             self.play_pause();
@@ -531,7 +674,9 @@ impl Editor {
         }
 
         let all = ui.max_rect();
-        let timeline_h = timeline::height(&self.doc) + 10.0;
+        self.fonts.poll(&ctx);
+        let room = all.height() - TOP - TRANSPORT - PICTURE_MIN - 10.0;
+        let timeline_h = self.timeline.height(&self.doc, room) + 10.0;
         let below = all.bottom() - timeline_h;
         let top = Rect::from_min_max(all.min, pos2(all.right(), all.top() + TOP));
         let transport = Rect::from_min_max(
@@ -577,6 +722,7 @@ impl Editor {
         self.panel(&mut panel_ui, &parts);
         let mut transport_ui = row(ui, "transport", transport.shrink2(vec2(14.0, 0.0)));
         self.transport(&mut transport_ui);
+        self.timeline.divider(ui, transport.top(), room, &self.doc);
 
         // Edited this frame: the timeline shows it at once.
         let parts = self.parts();
@@ -635,7 +781,20 @@ impl Editor {
 
     fn picture(&mut self, ui: &mut egui::Ui, room: Rect) {
         let t = self.now();
+        let families: Families = self
+            .doc
+            .edit
+            .overlays
+            .iter()
+            .filter_map(|o| match &o.kind {
+                OverlayKind::Text { font, bold, .. } => {
+                    Some((o.id, self.fonts.family(ui.ctx(), font.as_ref(), *bold)))
+                }
+                OverlayKind::Blur { .. } => None,
+            })
+            .collect();
         let mut scene = Scene {
+            families: &families,
             doc: &mut self.doc,
             selection: &mut self.selection,
             keyed: &self.keyed,
@@ -811,7 +970,7 @@ impl Editor {
         let button = |ui: &mut egui::Ui, b: Button<'_>, id: &str, hint: &str| {
             let r = ui.add(b.min_size(vec2(0.0, 30.0)));
             crate::probe_ui!(ui, r, "ed:{id}");
-            r.on_hover_text(hint).clicked()
+            tip_above(r, hint).clicked()
         };
         if button(
             ui,
@@ -861,7 +1020,7 @@ impl Editor {
             if r.changed() {
                 self.muted = false;
             }
-            r.on_hover_text("Preview volume. It doesn't change the video.");
+            tip_above(r, "Preview volume. It doesn't change the video.");
             let icon = if self.muted || self.volume <= 0.0 {
                 Icon::Muted
             } else {
@@ -870,12 +1029,75 @@ impl Editor {
             if icon_button(ui, icon, "Mute the preview") {
                 self.muted = !self.muted;
             }
+            ui.add_space(4.0);
+            let r = ui.add(Button::new("?").min_size(vec2(30.0, 30.0)));
+            crate::probe_ui!(ui, r, "ed:?");
+            shortcut_list(&r);
+            tip_above(r, "Keyboard shortcuts");
             if before != (self.volume, self.muted) {
                 self.player
                     .set_volume(if self.muted { 0.0 } else { self.volume });
             }
         });
     }
+}
+
+/// The "?" button's list.
+fn shortcut_list(r: &Response) {
+    egui::Popup::from_toggle_button_response(r)
+        .align(RectAlign::TOP_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            crate::probe!(ui.ctx(), ui.max_rect(), "ed_shortcuts");
+            ui.label(
+                RichText::new("Keyboard and mouse")
+                    .strong()
+                    .color(theme::TEXT_BRIGHT),
+            );
+            ui.add_space(2.0);
+            // Close together: all of it has to fit the smallest window.
+            ui.spacing_mut().interact_size.y = 17.0;
+            egui::Grid::new("editor shortcuts")
+                .num_columns(2)
+                .spacing([16.0, 3.0])
+                .show(ui, |ui| {
+                    for (keys, what) in SHORTCUTS {
+                        let small = |t: &str| RichText::new(t).size(theme::SMALL + 0.5);
+                        ui.label(small(keys).color(theme::ACCENT_TEXT));
+                        ui.label(small(what));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// A tooltip above the widget, where it doesn't cover the timeline.
+fn tip_above(r: Response, text: &str) -> Response {
+    tip_at(r, RectAlign::TOP, text)
+}
+
+/// A tooltip on that side of the widget: only after the pointer has rested a moment, and never
+/// while a button is held.
+fn tip_at(r: Response, side: RectAlign, text: &str) -> Response {
+    let (down, still) = r
+        .ctx
+        .input(|i| (i.pointer.any_down(), i.pointer.time_since_last_movement()));
+    if down || !r.contains_pointer() {
+        return r;
+    }
+    if still < TIP_DELAY && !r.is_tooltip_open() {
+        r.ctx
+            .request_repaint_after(Duration::from_secs_f32(TIP_DELAY - still));
+        return r;
+    }
+    let mut tip = if r.enabled() {
+        Tooltip::for_enabled(&r)
+    } else {
+        Tooltip::for_disabled(&r)
+    };
+    tip.popup = tip.popup.align(side);
+    tip.show(|ui| ui.label(text));
+    r
 }
 
 /// What the self-test can ask for.
@@ -891,6 +1113,24 @@ impl Editor {
             "summary" => model::summary(&self.parts(), self.info.duration).into(),
             "cuts" => self.doc.edit.cuts.len().into(),
             "overlays" => self.doc.edit.overlays.len().into(),
+            "strip" => f64::from(self.timeline.strip()).into(),
+            "font" => match self.selection.item().map(|i| (i, &self.doc.edit)) {
+                Some((Item::Overlay(id), e)) => e
+                    .overlays
+                    .iter()
+                    .find(|o| o.id == id)
+                    .and_then(|o| match &o.kind {
+                        OverlayKind::Text { font, .. } => font.as_ref(),
+                        OverlayKind::Blur { .. } => None,
+                    })
+                    .map_or(serde_json::Value::Null, |f| f.family.clone().into()),
+                _ => serde_json::Value::Null,
+            },
+            // The live document, as `edit:` shows the stored one.
+            k if k.starts_with('/') => serde_json::to_value(&self.doc.edit)
+                .ok()
+                .and_then(|v| v.pointer(k).cloned())
+                .unwrap_or(serde_json::Value::Null),
             "pending" => self.pending.is_some().into(),
             "question" => self.confirm.is_some().into(),
             "playing" => self.player.is_playing().into(),
@@ -899,6 +1139,11 @@ impl Editor {
             _ => serde_json::Value::Null,
         }
     }
+}
+
+/// The editor's sign, also on the queue's buttons.
+pub fn draw_scissors(painter: &egui::Painter, centre: egui::Pos2, color: egui::Color32) {
+    icons::draw(painter, Icon::Scissors, centre, color);
 }
 
 /// Room for a button that must not grow the panel.

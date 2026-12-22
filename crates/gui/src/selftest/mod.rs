@@ -23,6 +23,7 @@
 //!   [`fullpass`]).
 //! - `update`, `update_portable`: the update checker against a fake GitHub (see
 //!   [`updates`]; needs `VIDCOMP_UPDATE_TEST=installed` / `portable`).
+//! - `editor_bars`, `editor_bars_real`: its timeline, effect bars and fonts, on the same files.
 //! - `editor`, `editor_real`: the cut editor on a fake row, or on the first of
 //!   `VIDCOMP_SELFTEST_FILES` (see [`editor`]).
 //! - `fixes`, `gpulost`, `panic`, `update_close`: the review fixes (see [`fixes`]).
@@ -190,6 +191,9 @@ enum Step {
     /// Modifier keys held from now on.
     Mods(Modifiers),
     Text(&'static str),
+    /// Ctrl+C and Ctrl+V as the window reports them. The real clipboard isn't touched.
+    Copy,
+    Paste,
     Wheel(&'static str, f32),
     Do(Cmd),
     /// Primary button at a fraction of the widget's width (sliders).
@@ -326,8 +330,8 @@ fn main_script() -> Vec<Step> {
     s.extend(shot("trim_dialog"));
     s.extend(click("trim_ok"));
     s.extend([Wait(0.4), log("after_trim")]);
-    // Double-click on a trim cell opens the editor; Esc closes it.
-    s.extend(double_click("trim1"));
+    // The button in a row opens the editor; Esc closes it.
+    s.extend(click("trim1"));
     s.push(Do(Cmd::Expect("view.editor", "true", true)));
     s.extend(shot("trim_double_click"));
     s.extend([
@@ -504,6 +508,8 @@ impl SelfTest {
             "fixes" => fixes::fixes_script(),
             "editor" => editor::editor_script(false),
             "editor_real" => editor::editor_script(true),
+            "editor_bars" => editor::bars_script(false),
+            "editor_bars_real" => editor::bars_script(true),
             "gpulost" => fixes::gpu_lost_script(),
             "panic" => fixes::panic_script(),
             "update_close" => fixes::update_close_script(),
@@ -587,6 +593,7 @@ impl SelfTest {
                 | "fullpass"
                 | "fixes"
                 | "editor"
+                | "editor_bars"
                 | "gpulost"
                 | "panic"
                 | "update_close"
@@ -749,6 +756,8 @@ impl SelfTest {
                 }
                 Step::Mods(m) => raw.events.push(Event::ModifiersChanged(m)),
                 Step::Text(t) => raw.events.push(Event::Text(t.to_owned())),
+                Step::Copy => raw.events.push(Event::Copy),
+                Step::Paste => raw.events.push(Event::Paste("x".into())),
                 Step::DropFiles => {
                     let files = std::env::var("VIDCOMP_SELFTEST_FILES").unwrap_or_default();
                     for f in files.split(';').filter(|f| !f.is_empty()) {
