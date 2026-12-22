@@ -397,21 +397,24 @@ impl Frame<'_> {
         for k in 0..n {
             let _ = write!(chain, "[{tag}x{k}]");
         }
-        let _ = write!(chain, "concat=n={n},fps={}", self.rate);
+        // Every piece has all its frames, so counting them puts them in their places. Not
+        // `fps`, which loses the last one in a graph that gets its frames from another.
+        let _ = write!(chain, "concat=n={n},setpts=N/({})/TB", self.rate);
     }
 
-    /// Takes the joined parts at the label `from` apart again, lets `filters` go on with each
-    /// of them (its index and its own clock) and ends them in the labels `{to}0`, `{to}1`, ...
+    /// Takes the parts, joined at the label `from`, apart again (`counts` are their frames),
+    /// lets `filters` go on with each of them (its index and its own clock) and ends them in
+    /// the labels `{to}0`, `{to}1`, ...
     fn each_part(
         &self,
         from: &str,
         segs: &[Span],
+        counts: &[u64],
         to: &str,
         filters: impl Fn(&mut String, usize, Span),
     ) -> String {
         let n = segs.len();
-        // `fps`: between graphs the frame rate isn't passed on.
-        let mut g = format!("[{from}]fps={}", self.rate);
+        let mut g = format!("[{from}]null");
         if n > 1 {
             let _ = write!(g, ",split={n}");
             for k in 0..n {
@@ -419,9 +422,9 @@ impl Frame<'_> {
             }
         }
         let mut at = 0;
-        for (k, seg) in segs.iter().enumerate() {
+        for (k, (seg, frames)) in segs.iter().zip(counts).enumerate() {
             if n > 1 {
-                let end = at + frame_count(&[*seg], self.fps);
+                let end = at + frames;
                 let _ = write!(
                     g,
                     ";[{to}p{k}]trim=start_frame={at}:end_frame={end},setpts=PTS-STARTPTS"
@@ -429,15 +432,33 @@ impl Frame<'_> {
                 at = end;
             }
             filters(&mut g, k, *seg);
-            let _ = write!(g, ",format={}[{to}{k}]", self.fmt);
+            // The zoom's `fps` may have lost the last frame.
+            let _ = write!(
+                g,
+                ",tpad=stop=3:stop_mode=clone,setpts=N/({})/TB,trim=end_frame={frames},\
+                 format={}[{to}{k}]",
+                self.rate, self.fmt
+            );
         }
         g
+    }
+
+    /// How many frames each part has in the joined video. Rounded where the parts end there,
+    /// not one by one, so the picture never gets away from the sound.
+    fn part_frames(&self, segs: &[Span]) -> Vec<u64> {
+        let mut from = 0;
+        (1..=segs.len())
+            .map(|n| {
+                let to = frame_count(&segs[..n], self.fps).max(from + 1);
+                to - std::mem::replace(&mut from, to)
+            })
+            .collect()
     }
 
     /// Joins the pictures of the parts in the labels `{from}0`, `{from}1`, ...
     fn join_parts(&self, from: &str, n: usize) -> String {
         let labels: String = (0..n).map(|k| format!("[{from}{k}]")).collect();
-        format!("{labels}concat=n={n},fps={}", self.rate)
+        format!("{labels}concat=n={n},setpts=N/({})/TB", self.rate)
     }
 
     /// The first frame of a part at or after a source time, with the tolerance of
@@ -1363,6 +1384,7 @@ pub(crate) fn build_edit_commands(
     // Joined, because a graph that several parts reach through others hangs: the frames of
     // the later parts fill its queue while it waits for the first part.
     let chained = groups_of_blurs.len() > 1;
+    let counts = frame.part_frames(segs);
     let blurs = groups_of_blurs.first().map_or(&[][..], Vec::as_slice);
     let mut video = String::new();
     // The part's own range on the clock of an input it shares.
@@ -1398,7 +1420,7 @@ pub(crate) fn build_edit_commands(
                 let _ = write!(part, "[{i}:v:0]");
             }
             part.push_str(&base);
-            if n > 1 {
+            if n > 1 && !chained {
                 // As many frames as fit the part's length, to the nearest: `fps` can add
                 // one at the end, which would push everything after the join back. Counted
                 // in frames: a time half a frame before the end rounded the wrong way at
@@ -1410,7 +1432,7 @@ pub(crate) fn build_edit_commands(
                 let _ = write!(
                     part,
                     ",tpad=stop=-1:stop_mode=clone,trim=end_frame={}",
-                    frame_count(&[seg], frame.fps)
+                    counts[k]
                 );
             } else if edit.has_effects() && !chained {
                 frame.effects(&mut part, seg, blurs, &format!("s{k}"));
@@ -1424,14 +1446,15 @@ pub(crate) fn build_edit_commands(
         video.push_str("[g0]");
         before.push(std::mem::take(&mut video));
         for (g, group) in groups_of_blurs.iter().enumerate() {
-            let mut graph = frame.each_part(&format!("g{g}"), segs, "o", |chain, k, seg| {
-                frame.blurs(chain, seg, group, &format!("g{g}s{k}"));
-            });
+            let mut graph =
+                frame.each_part(&format!("g{g}"), segs, &counts, "o", |chain, k, seg| {
+                    frame.blurs(chain, seg, group, &format!("g{g}s{k}"));
+                });
             let _ = write!(graph, ";{}[g{}]", frame.join_parts("o", n), g + 1);
             before.push(graph);
         }
         let last = format!("g{}", groups_of_blurs.len());
-        video = frame.each_part(&last, segs, "v", |chain, k, seg| {
+        video = frame.each_part(&last, segs, &counts, "v", |chain, k, seg| {
             frame.effects(chain, seg, &[], &format!("s{k}"));
         });
         video.push(';');
@@ -1501,6 +1524,23 @@ pub(crate) fn build_edit_commands(
         }
         if with_audio {
             g.push_str(&audio);
+        }
+        if chained {
+            // The frames are counted already.
+            let _ = write!(g, "{}[vout]", frame.join_parts("v", n));
+            if tracks > 0 {
+                g.push(';');
+                for k in 0..n {
+                    for j in 0..tracks {
+                        let _ = write!(g, "[a{k}_{j}]");
+                    }
+                }
+                let _ = write!(g, "concat=n={n}:v=0:a={tracks}");
+                for j in 0..tracks {
+                    let _ = write!(g, "[aout{j}]");
+                }
+            }
+            return g;
         }
         for k in 0..n {
             let _ = write!(g, "[v{k}]");
@@ -1843,6 +1883,9 @@ mod tests {
         );
         let chain = drawn(&f, part);
         assert!(chain.contains("concat=n=8"), "{chain}");
+        // Parts of 2.5 frames each keep up with the sound.
+        let short = [Span::new(0.0, 2.5 / 60.0); 4];
+        assert_eq!(f.part_frames(&short), [3, 2, 3, 2]);
         // All at once: never more than a few in one graph, and the parts joined before.
         let edit = blurs(&[(0.0, 10.0); 10]);
         let info: MediaInfo = serde_json::from_value(serde_json::json!({
@@ -1881,10 +1924,10 @@ mod tests {
             .map(|g| g.matches("overlay=").count())
             .collect();
         assert_eq!(counts, [0, 8, 8, 4, 0]);
-        assert!(graphs[1].starts_with("[g0]fps=60/1,split=2[op0][op1];[op0]trim="));
+        assert!(graphs[1].starts_with("[g0]null,split=2[op0][op1];[op0]trim="));
         assert!(graphs[1].contains("trim=start_frame=120:end_frame=540,setpts=PTS-STARTPTS"));
-        assert!(graphs[3].ends_with("[o0][o1]concat=n=2,fps=60/1[g3]"));
-        assert!(graphs[4].starts_with("[g3]fps=60/1,split=2"));
+        assert!(graphs[3].ends_with("[o0][o1]concat=n=2,setpts=N/(60/1)/TB[g3]"));
+        assert!(graphs[4].starts_with("[g3]null,split=2"));
     }
 
     #[test]
