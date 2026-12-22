@@ -56,8 +56,9 @@ Right-click a file for more: **Copy output file** (then paste it straight into D
 Ctrl+V), show or play the output or the original, set or clear a trim, compress it again, or
 remove it from the list.
 
-**Trim**: to compress only part of a clip, double-click its **Trim** cell (or right-click →
-*Set trim...*) and enter a start and an end, written as `75`, `1:15` or `0:01:15.5`.
+**Cut and edit**: double-click a file (or right-click → *Cut / edit...*) to open the
+[cut editor](#the-cut-editor). To type a start and an end instead, right-click → *Set trim...*;
+times are written as `75`, `1:15` or `0:01:15.5`.
 
 **⚡ Turbo** uses the encoder's fastest settings, for more speed. With H.265 on an NVIDIA card,
 on a PC that was busy with other programs, it was about twice as fast as normal mode (1.9-2.2x)
@@ -71,6 +72,36 @@ the 40 s clip (72.7 against 76.3): the difference shows mainly in fast-moving, f
 scenes, so normal mode is the better choice for those. Turbo with H.265 NVENC always runs the encoder's fastest preset
 and ignores the Encoder tab's multipass, lookahead and adaptive-quantisation settings. Turbo
 with the H.264 and AV1 encoders was not compared with normal mode.
+
+### The cut editor
+
+The editor shows the video with a timeline below it. Drag on the timeline to move through the
+video; what you cut away is dimmed, and the length that is left is shown at the top. **Done** goes
+back to the queue, where **Compress** makes the file. The original is never changed.
+
+- **Start and end**: *Set IN* and *Set OUT* at the playhead, or drag the handles.
+- **Cut a piece out of the middle**: *Cut out from here...* at its start, then *to here* at its
+  end. Repeat as often as you like; the parts that are left are joined.
+- **Save as**:
+  - *Cut + compress* cuts exactly to the frame and compresses to your target size.
+  - *Cut only* copies the video without compressing it again: very fast, no quality loss. Such a
+    copy can only start at a keyframe, so each part may start a little earlier than you set it; the
+    editor marks where. The file is saved as `name_cut`. Not available together with effects.
+- **Effects**: blur (box or circle), text, and zoom. Drag them on the picture to place them. With
+  *Keyframes* on, moving one at different times makes it travel between those places in a straight
+  line. Effects are drawn on the CPU, so these videos take longer to compress, most of all with a
+  zoom at 4K.
+
+| Key | Does |
+|---|---|
+| Space | Play or pause (skips what is cut out) |
+| ← / → | One frame back or forward; with Shift one second |
+| ↑ / ↓ | Previous or next edit point |
+| I / O | Set IN / OUT |
+| X | Start a cut-out, then end it |
+| Delete | Remove the selected cut, effect or key |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Mouse wheel on the timeline | Zoom the timeline |
 
 ### The settings tabs
 
@@ -212,6 +243,17 @@ command still encoding from the install folder is not protected, so let it finis
 update closes it. If the update fails, the app is not restarted; the next time you start it, it
 tells you the update did not finish and where setup's log is. Copies that weren't installed with
 the installer get a *Download* button that opens the release page instead.
+
+## What's new in 2.1.0
+
+- **A cut editor** with a preview, sound and a timeline: set a start and an end, cut pieces out of
+  the middle and have the rest joined, save without quality loss (*Cut only*) or compressed. It
+  also has simple effects: blur, text and zoom, each with optional keyframes. See
+  [The cut editor](#the-cut-editor).
+- **Double-clicking a file** in the queue opens the editor. Typing a trim is now in the right-click
+  menu. Finished files still open their result in Explorer.
+- **The Bicubic and Bilinear scalers do what they say on NVIDIA cards.** Bicubic was really
+  bilinear, and Bilinear was nearest neighbour, the roughest one. Lanczos, the default, was right.
 
 ## What's new in 2.0.2
 
