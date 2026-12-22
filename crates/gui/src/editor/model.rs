@@ -152,6 +152,9 @@ impl Doc {
             w,
             h,
             keys: vec![PosKey { t, x, y }],
+            opacity: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
         });
         id
     }
@@ -804,6 +807,7 @@ mod tests {
             color: [0; 3],
             bold: false,
             background: false,
+            font: None,
         };
         d.add_overlay(text, 0.0, &info());
         let (short, full) = cell_label(Some(&i), t, &d.edit).unwrap();

@@ -283,6 +283,7 @@ impl Editor {
                     color: [255, 255, 255],
                     bold: false,
                     background: false,
+                    font: None,
                 });
             }
             let on = !self.doc.edit.zoom.is_empty();

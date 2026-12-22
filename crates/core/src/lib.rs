@@ -46,7 +46,7 @@ pub use config::{
     save_calibration_to,
 };
 pub use edit::{
-    BlurShape, Edit, MAX_ZOOM, MIN_SEGMENT, Overlay, OverlayKind, PosKey, Span, ZoomKey,
+    BlurShape, Edit, MAX_ZOOM, MIN_SEGMENT, Overlay, OverlayKind, PosKey, Span, TextFont, ZoomKey,
     blur_radius, edited_duration, segments, view_at,
 };
 pub use encode::{CancelToken, EncodeResult, ProgressFn, encode, encode_edit, run_ffmpeg};

@@ -508,6 +508,9 @@ fn edited_encode_and_cut_only() {
                 y: 0.5,
             },
         ],
+        opacity: 1.0,
+        fade_in: 0.0,
+        fade_out: 0.0,
     };
     let blur = |shape| OverlayKind::Blur {
         shape,
@@ -526,6 +529,7 @@ fn edited_encode_and_cut_only() {
                     color: [255, 255, 0],
                     bold: true,
                     background: true,
+                    font: None,
                 },
             ),
         ],
@@ -544,6 +548,7 @@ fn edited_encode_and_cut_only() {
             },
         ],
         lossless: true,
+        ..Default::default()
     };
     // Effects win over "cut only".
     let (plan, out) = run(&edit, "effects.mp4").unwrap();

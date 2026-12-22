@@ -310,6 +310,7 @@ impl Frame<'_> {
             color,
             bold,
             background,
+            font: _, // not drawn yet
         } = &o.kind
         else {
             return;
@@ -741,6 +742,7 @@ mod tests {
                     color: [255, 0, 16],
                     bold: false,
                     background: true,
+                    font: None,
                 },
                 span: Span::new(1.0, 2.0),
                 w: 0.0,
@@ -750,6 +752,9 @@ mod tests {
                     x: 0.5,
                     y: 0.5,
                 }],
+                opacity: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
             }],
             ..Edit::default()
         };

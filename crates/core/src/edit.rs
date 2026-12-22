@@ -11,6 +11,8 @@
 //! after the last. Order of effects: blur, then zoom, then text. A blur therefore sticks to the
 //! thing it hides when the view zooms, and text stays where it was put on the output picture.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::plan::{Trim, trim_bounds};
@@ -73,7 +75,22 @@ pub enum OverlayKind {
         bold: bool,
         /// A half-transparent black box behind the text.
         background: bool,
+        /// `None` = Segoe UI.
+        #[serde(default)]
+        font: Option<TextFont>,
     },
+}
+
+/// The font of a text. The editor finds the files; the export only opens them. A file that is
+/// gone by then (font uninstalled) falls back to Segoe UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextFont {
+    /// Name shown in the list, e.g. "Impact".
+    pub family: String,
+    /// Font file whose first face is the regular style (ffmpeg only opens the first face).
+    pub regular: PathBuf,
+    /// The bold style's file, when the family has one. Without it, bold uses `regular`.
+    pub bold: Option<PathBuf>,
 }
 
 /// Where an overlay's centre is at time `t`.
@@ -98,6 +115,32 @@ pub struct Overlay {
     pub h: f64,
     /// Sorted by time, never empty. One key = it doesn't move.
     pub keys: Vec<PosKey>,
+    /// How much of it shows, 0.0 (nothing) to 1.0 (fully). A blur at 0.5 is half the blurred
+    /// and half the sharp picture. See [`Overlay::opacity_at`].
+    #[serde(default = "one")]
+    pub opacity: f64,
+    /// Seconds from the start of `span` over which it appears, and before its end over which
+    /// it disappears. 0.0 = at once.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// 0..1 ramp up after the start and down before the end of `span`; 0 outside it. Where both
+/// ramps overlap (a short span) the lower one counts.
+fn ramp(span: Span, fade_in: f64, fade_out: f64, t: f64) -> f64 {
+    if !span.contains(t) {
+        return 0.0;
+    }
+    let part = |passed: f64, whole: f64| if whole > 0.0 { passed / whole } else { 1.0 };
+    part(t - span.start, fade_in)
+        .min(part(span.end - t, fade_out))
+        .clamp(0.0, 1.0)
 }
 
 /// Zoom at time `t`: `zoom` 1.0 shows the whole frame, 2.0 a quarter of it around `(x, y)`.
@@ -119,6 +162,12 @@ pub struct Edit {
     pub overlays: Vec<Overlay>,
     /// Sorted by time. Empty = no zoom. One key = a constant zoom.
     pub zoom: Vec<ZoomKey>,
+    /// When the zoom applies; outside it the whole frame shows. `None` = always.
+    pub zoom_span: Option<Span>,
+    /// Seconds over which the picture zooms in after the start of `zoom_span` and back out
+    /// before its end. 0.0 = a hard jump. Without a `zoom_span` they do nothing.
+    pub zoom_ease_in: f64,
+    pub zoom_ease_out: f64,
     /// Copy the video without re-encoding ("Cut only"). Ignored while there are effects.
     pub lossless: bool,
 }
@@ -132,6 +181,20 @@ impl Edit {
     /// Something that changes the picture, so the video has to be encoded.
     pub fn has_effects(&self) -> bool {
         !self.overlays.is_empty() || self.zoom.iter().any(|k| k.zoom > 1.0)
+    }
+
+    /// The visible part of the frame at `t`, like [`view_at`], with the zoom's span and eases:
+    /// during an ease the zoom factor goes linearly between 1 and what the keys say, around
+    /// the keys' centre.
+    pub fn view_at(&self, t: f64) -> (f64, f64, f64) {
+        let Some([z, cx, cy]) = lerp_at(&self.zoom, t, |k| k.t, |k| [k.zoom, k.x, k.y]) else {
+            return (0.0, 0.0, 1.0);
+        };
+        let amount = match self.zoom_span {
+            Some(span) => ramp(span, self.zoom_ease_in, self.zoom_ease_out, t),
+            None => 1.0,
+        };
+        view(1.0 + (z - 1.0) * amount, cx, cy)
     }
 
     /// Really copies the streams: asked for, and nothing changes the picture.
@@ -201,13 +264,23 @@ impl Overlay {
         let [x, y] = lerp_at(&self.keys, t, |k| k.t, |k| [k.x, k.y]).unwrap_or([0.5, 0.5]);
         (x, y)
     }
+
+    /// How much of it shows at `t`: `opacity` times the fades, 0 outside `span`.
+    pub fn opacity_at(&self, t: f64) -> f64 {
+        self.opacity.clamp(0.0, 1.0) * ramp(self.span, self.fade_in, self.fade_out, t)
+    }
 }
 
 /// The visible part of the frame at `t` as `(x, y, size)`: top-left corner and size, fractions
 /// of the frame (width and height are both `size` = 1 / zoom). Never reaches outside the
-/// frame. Zoom and centre are linear between keys.
+/// frame. Zoom and centre are linear between keys. Ignores [`Edit::zoom_span`]: use
+/// [`Edit::view_at`] for what really shows.
 pub fn view_at(zoom: &[ZoomKey], t: f64) -> (f64, f64, f64) {
     let [z, cx, cy] = lerp_at(zoom, t, |k| k.t, |k| [k.zoom, k.x, k.y]).unwrap_or([1.0, 0.5, 0.5]);
+    view(z, cx, cy)
+}
+
+fn view(z: f64, cx: f64, cy: f64) -> (f64, f64, f64) {
     let size = 1.0 / z.clamp(1.0, MAX_ZOOM);
     let corner = |c: f64| (c - size / 2.0).clamp(0.0, 1.0 - size);
     (corner(cx), corner(cy), size)
@@ -285,12 +358,49 @@ mod tests {
                     y: 0.4,
                 },
             ],
+            opacity: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
         };
         assert_eq!(o.center_at(0.0), (0.2, 0.4));
         assert!((o.center_at(3.0).0 - 0.4).abs() < 1e-12);
         assert_eq!(o.center_at(9.0), (0.6, 0.4));
         let json = serde_json::to_string(&o).unwrap();
         assert_eq!(serde_json::from_str::<Overlay>(&json).unwrap(), o);
+    }
+
+    #[test]
+    fn fades_and_eases_ramp_inside_the_span() {
+        let mut e = Edit {
+            zoom: vec![ZoomKey {
+                t: 0.0,
+                zoom: 3.0,
+                x: 0.5,
+                y: 0.5,
+            }],
+            zoom_span: Some(Span::new(2.0, 8.0)),
+            zoom_ease_in: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(e.view_at(1.0).2, 1.0);
+        assert_eq!(e.view_at(3.0).2, 0.5);
+        assert!((e.view_at(5.0).2 - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(e.view_at(8.0).2, 1.0);
+        e.zoom_span = None;
+        assert_eq!(e.view_at(1.0), view_at(&e.zoom, 1.0));
+
+        // Written before fades existed.
+        let old = r#"{"id":1,"type":"blur","shape":"rect","strength":0.5,
+            "span":{"start":2.0,"end":6.0},"w":0.1,"h":0.1,"keys":[{"t":2.0,"x":0.5,"y":0.5}]}"#;
+        let mut o: Overlay = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            [o.opacity_at(1.9), o.opacity_at(2.0), o.opacity_at(6.0)],
+            [0.0, 1.0, 0.0]
+        );
+        (o.opacity, o.fade_in, o.fade_out) = (0.8, 1.0, 2.0);
+        assert!((o.opacity_at(2.5) - 0.4).abs() < 1e-12);
+        assert!((o.opacity_at(3.5) - 0.8).abs() < 1e-12);
+        assert!((o.opacity_at(5.0) - 0.4).abs() < 1e-12);
     }
 
     #[test]
