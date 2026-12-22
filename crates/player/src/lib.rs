@@ -109,7 +109,7 @@ impl Player {
         let shared = Arc::new(Shared {
             decoder: Decoder::new(&info),
             processes: Group::default(),
-            volume: AtomicU32::new(1.0f32.to_bits()),
+            volume: AtomicU32::new(audio::DEFAULT_VOLUME.to_bits()),
             state: Mutex::new(State {
                 closed: false,
                 grid,

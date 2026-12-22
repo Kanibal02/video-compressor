@@ -6,6 +6,19 @@ pub(crate) const RATE: u32 = 48_000;
 /// One buffer: 20 ms of sound.
 pub(crate) const CHUNK_BYTES: usize = RATE as usize / 50 * 4;
 
+/// Volume of a new player. Half, because clips can be far louder than whatever was playing
+/// before and the first press of play shouldn't startle anyone.
+pub(crate) const DEFAULT_VOLUME: f32 = 0.5;
+
+/// Test runs never touch the sound device: `VIDCOMP_NO_SOUND` says so directly, and
+/// `VIDCOMP_GUI_POS` (test placement of the window) marks a run nobody asked to hear.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn silenced() -> bool {
+    ["VIDCOMP_NO_SOUND", "VIDCOMP_GUI_POS"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+}
+
 #[cfg(windows)]
 pub(crate) use windows::Output;
 
@@ -37,8 +50,11 @@ mod windows {
     }
 
     impl Output {
-        /// Opens the default device, paused. `None` when there is none.
+        /// Opens the default device, paused. `None` when there is none or this is a test run.
         pub fn open() -> Option<Self> {
+            if super::silenced() {
+                return None;
+            }
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
                 nChannels: 2,
