@@ -245,23 +245,6 @@ struct Frame<'a> {
     levels: RefCell<Vec<(String, Vec<u8>)>>,
 }
 
-/// The filters of one part. Most of the time a single chain; where too much would follow
-/// each other the chain goes on in another graph, which ffmpeg runs on a thread of its own.
-struct Chain {
-    /// Finished graphs, each ending in the label the next one starts with.
-    done: Vec<String>,
-    now: String,
-}
-
-impl Chain {
-    fn next_graph(&mut self, label: &str, rate: &str) {
-        let _ = write!(self.now, "[{label}]");
-        // `fps` so the encoder still learns the frame rate.
-        let next = format!("[{label}]fps={rate}");
-        self.done.push(std::mem::replace(&mut self.now, next));
-    }
-}
-
 /// The font files the texts use, read once, and which overlay uses which.
 #[derive(Default)]
 struct Fonts {
@@ -362,11 +345,11 @@ fn work_size(info: &MediaInfo, plan: &Plan, z: f64) -> (u32, u32) {
 }
 
 impl Frame<'_> {
-    /// The blur, zoom and text filters for one part, going on after `chain`, whose last
-    /// filter stays unlabelled. `tag` keeps labels unique.
-    fn effects(&self, chain: &mut Chain, seg: Span, tag: &str) {
-        self.blurs(chain, seg, tag);
-        let chain = &mut chain.now;
+    /// The blur, zoom and text filters for one part, as a piece of a filter graph that goes
+    /// on after `chain` and leaves its last filter unlabelled. `blurs` are the overlays to
+    /// blur with, `tag` keeps labels unique.
+    fn effects(&self, chain: &mut String, seg: Span, blurs: &[usize], tag: &str) {
+        self.blurs(chain, seg, blurs, tag);
         self.zoom(chain, seg, tag);
         let _ = write!(chain, ",format={}", self.fmt);
         for (i, o) in self.edit.overlays.iter().enumerate() {
@@ -376,59 +359,85 @@ impl Frame<'_> {
         }
     }
 
-    /// All blurs of a part. A blur costs a copy of every frame even while it doesn't show,
-    /// so with more than a few the part is split where they start and end, and each piece
-    /// only gets its own. Where many show at once they are spread over several graphs.
-    fn blurs(&self, chain: &mut Chain, seg: Span, tag: &str) {
-        let blurs: Vec<usize> = (0..self.edit.overlays.len())
-            .filter(|&i| {
-                let o = &self.edit.overlays[i];
-                matches!(o.kind, OverlayKind::Blur { .. }) && visible(o, seg)
-            })
+    /// Those of `blurs` that show in a part. A blur costs a copy of every frame even while
+    /// it doesn't show, so with more than a few the part is split where they start and end,
+    /// and each piece only gets its own.
+    fn blurs(&self, chain: &mut String, seg: Span, blurs: &[usize], tag: &str) {
+        let blurs: Vec<usize> = blurs
+            .iter()
+            .copied()
+            .filter(|i| visible(&self.edit.overlays[*i], seg))
             .collect();
         if blurs.len() <= FEW_BLURS {
             for i in blurs {
-                self.blur(&mut chain.now, seg, i, &format!("{tag}b{i}"));
+                self.blur(chain, seg, i, &format!("{tag}b{i}"));
             }
             return;
         }
-        for (g, group) in self.blur_groups(&blurs, seg).into_iter().enumerate() {
-            if g > 0 {
-                chain.next_graph(&format!("{tag}g{g}"), self.rate);
-            }
-            let pieces = self.blur_pieces(&group, seg);
-            let (tag, chain) = (format!("{tag}g{g}"), &mut chain.now);
-            let n = pieces.len();
-            let part = |chain: &mut String, (frames, blurs): &(Range<u64>, Vec<usize>)| {
-                let at = |f: u64| seg.start + f as f64 / self.fps;
-                for i in blurs {
-                    let sub = Span::new(at(frames.start), at(frames.end));
-                    self.blur(chain, sub, *i, &format!("{tag}f{}b{i}", frames.start));
-                }
-            };
-            if let [one] = pieces.as_slice() {
-                part(chain, one);
-                continue;
-            }
-            let _ = write!(chain, ",format={},split={n}", self.fmt);
-            for k in 0..n {
-                let _ = write!(chain, "[{tag}u{k}]");
-            }
-            for (k, p) in pieces.iter().enumerate() {
-                let _ = write!(chain, ";[{tag}u{k}]trim=start_frame={}", p.0.start);
-                if k + 1 < n {
-                    let _ = write!(chain, ":end_frame={}", p.0.end);
-                }
-                chain.push_str(",setpts=PTS-STARTPTS");
-                part(chain, p);
-                let _ = write!(chain, "[{tag}v{k}]");
-            }
-            chain.push(';');
-            for k in 0..n {
-                let _ = write!(chain, "[{tag}v{k}]");
-            }
-            let _ = write!(chain, "concat=n={n},fps={}", self.rate);
+        let pieces = self.blur_pieces(&blurs, seg);
+        let n = pieces.len();
+        let _ = write!(chain, ",format={},split={n}", self.fmt);
+        for k in 0..n {
+            let _ = write!(chain, "[{tag}w{k}]");
         }
+        for (k, (frames, blurs)) in pieces.iter().enumerate() {
+            let _ = write!(chain, ";[{tag}w{k}]trim=start_frame={}", frames.start);
+            if k + 1 < n {
+                let _ = write!(chain, ":end_frame={}", frames.end);
+            }
+            chain.push_str(",setpts=PTS-STARTPTS");
+            let at = |f: u64| seg.start + f as f64 / self.fps;
+            for i in blurs {
+                let sub = Span::new(at(frames.start), at(frames.end));
+                self.blur(chain, sub, *i, &format!("{tag}w{k}b{i}"));
+            }
+            let _ = write!(chain, "[{tag}x{k}]");
+        }
+        chain.push(';');
+        for k in 0..n {
+            let _ = write!(chain, "[{tag}x{k}]");
+        }
+        let _ = write!(chain, "concat=n={n},fps={}", self.rate);
+    }
+
+    /// Takes the joined parts at the label `from` apart again, lets `filters` go on with each
+    /// of them (its index and its own clock) and ends them in the labels `{to}0`, `{to}1`, ...
+    fn each_part(
+        &self,
+        from: &str,
+        segs: &[Span],
+        to: &str,
+        filters: impl Fn(&mut String, usize, Span),
+    ) -> String {
+        let n = segs.len();
+        // `fps`: between graphs the frame rate isn't passed on.
+        let mut g = format!("[{from}]fps={}", self.rate);
+        if n > 1 {
+            let _ = write!(g, ",split={n}");
+            for k in 0..n {
+                let _ = write!(g, "[{to}p{k}]");
+            }
+        }
+        let mut at = 0;
+        for (k, seg) in segs.iter().enumerate() {
+            if n > 1 {
+                let end = at + frame_count(&[*seg], self.fps);
+                let _ = write!(
+                    g,
+                    ";[{to}p{k}]trim=start_frame={at}:end_frame={end},setpts=PTS-STARTPTS"
+                );
+                at = end;
+            }
+            filters(&mut g, k, *seg);
+            let _ = write!(g, ",format={}[{to}{k}]", self.fmt);
+        }
+        g
+    }
+
+    /// Joins the pictures of the parts in the labels `{from}0`, `{from}1`, ...
+    fn join_parts(&self, from: &str, n: usize) -> String {
+        let labels: String = (0..n).map(|k| format!("[{from}{k}]")).collect();
+        format!("{labels}concat=n={n},fps={}", self.rate)
     }
 
     /// The first frame of a part at or after a source time, with the tolerance of
@@ -445,22 +454,27 @@ impl Frame<'_> {
         at(span.start)..at(span.end)
     }
 
-    /// Splits blurs into groups that are drawn one after the other, so that nowhere more
-    /// than [`MAX_CHAINED_BLURS`] of a group show at once.
-    fn blur_groups(&self, blurs: &[usize], seg: Span) -> Vec<Vec<usize>> {
-        let mut groups: Vec<Vec<usize>> = vec![Vec::new()];
-        for &i in blurs {
+    /// The blurs in groups that are drawn one after the other, so that nowhere more than
+    /// [`MAX_CHAINED_BLURS`] of a group show at once.
+    fn blur_groups(&self, segs: &[Span]) -> Vec<Vec<usize>> {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, o) in self.edit.overlays.iter().enumerate() {
+            let shows = segs.iter().any(|s| visible(o, *s));
+            if !matches!(o.kind, OverlayKind::Blur { .. }) || !shows {
+                continue;
+            }
             let Some(group) = groups.last_mut() else {
-                break;
+                groups.push(vec![i]);
+                continue;
             };
             group.push(i);
-            // The most at once is reached where one of them starts.
-            let ranges: Vec<Range<u64>> = group.iter().map(|&k| self.frames_of(seg, k)).collect();
-            let most = ranges
-                .iter()
-                .map(|a| ranges.iter().filter(|b| b.contains(&a.start)).count())
-                .max();
-            if most > Some(MAX_CHAINED_BLURS) {
+            let crowded = segs.iter().any(|seg| {
+                let on: Vec<Range<u64>> = group.iter().map(|&k| self.frames_of(*seg, k)).collect();
+                // The most at once is reached where one of them starts.
+                on.iter()
+                    .any(|a| on.iter().filter(|b| b.contains(&a.start)).count() > MAX_CHAINED_BLURS)
+            });
+            if crowded {
                 group.pop();
                 groups.push(vec![i]);
             }
@@ -1343,20 +1357,24 @@ pub(crate) fn build_edit_commands(
         );
     }
     let n = segs.len();
-    // Inputs that several parts share, and the graphs before the last one.
-    let mut shares = String::new();
-    let mut before: Vec<String> = Vec::new();
+    let groups_of_blurs = frame.blur_groups(segs);
+    // With too many blurs at once for one graph, the parts are joined first and the groups
+    // of blurs each get a graph of their own (and a thread, so they work side by side).
+    // Joined, because a graph that several parts reach through others hangs: the frames of
+    // the later parts fill its queue while it waits for the first part.
+    let chained = groups_of_blurs.len() > 1;
+    let blurs = groups_of_blurs.first().map_or(&[][..], Vec::as_slice);
     let mut video = String::new();
     // The part's own range on the clock of an input it shares.
     let mut ranges: Vec<Option<(f64, f64)>> = Vec::with_capacity(n);
     for (i, g) in groups.iter().enumerate() {
         let shared = g.len() > 1;
         if shared {
-            let _ = write!(shares, "[{i}:v:0]split={}", g.len());
+            let _ = write!(video, "[{i}:v:0]split={}", g.len());
             for k in g.clone() {
-                let _ = write!(shares, "[i{k}]");
+                let _ = write!(video, "[i{k}]");
             }
-            shares.push(';');
+            video.push(';');
         }
         for k in g.clone() {
             let seg = segs[k];
@@ -1387,23 +1405,36 @@ pub(crate) fn build_edit_commands(
                 // some rates (30 fps), which lost the part's last frame.
                 let _ = write!(part, ",trim=end_frame={}", frame_count(&[seg], frame.fps));
             }
-            if edit.has_effects() {
-                let mut chain = Chain {
-                    done: Vec::new(),
-                    now: part,
-                };
-                frame.effects(&mut chain, seg, &format!("s{k}"));
-                before.append(&mut chain.done);
-                part = chain.now;
+            if chained && n > 1 {
+                // The effects find the parts by counting frames.
+                let _ = write!(
+                    part,
+                    ",tpad=stop=-1:stop_mode=clone,trim=end_frame={}",
+                    frame_count(&[seg], frame.fps)
+                );
+            } else if edit.has_effects() && !chained {
+                frame.effects(&mut part, seg, blurs, &format!("s{k}"));
             }
             let _ = write!(video, "{part},format={}[v{k}];", frame.fmt);
         }
     }
-    if before.is_empty() {
-        video.insert_str(0, &shares);
-    } else if !shares.is_empty() {
-        // Not in the last graph: it would wait for graphs that wait for it.
-        before.insert(0, shares.trim_end_matches(';').to_string());
+    let mut before: Vec<String> = Vec::new();
+    if chained {
+        video.push_str(&frame.join_parts("v", n));
+        video.push_str("[g0]");
+        before.push(std::mem::take(&mut video));
+        for (g, group) in groups_of_blurs.iter().enumerate() {
+            let mut graph = frame.each_part(&format!("g{g}"), segs, "o", |chain, k, seg| {
+                frame.blurs(chain, seg, group, &format!("g{g}s{k}"));
+            });
+            let _ = write!(graph, ";{}[g{}]", frame.join_parts("o", n), g + 1);
+            before.push(graph);
+        }
+        let last = format!("g{}", groups_of_blurs.len());
+        video = frame.each_part(&last, segs, "v", |chain, k, seg| {
+            frame.effects(chain, seg, &[], &format!("s{k}"));
+        });
+        video.push(';');
     }
 
     // ---- audio of each part (a single part goes through the normal audio arguments)
@@ -1537,15 +1568,12 @@ mod tests {
     use super::*;
     use crate::edit::PosKey;
 
-    /// All filters of a part, its graphs separated by `|`.
+    /// All filters of a part.
     fn drawn(frame: &Frame<'_>, seg: Span) -> String {
-        let mut chain = Chain {
-            done: Vec::new(),
-            now: String::new(),
-        };
-        frame.effects(&mut chain, seg, "s0");
-        chain.done.push(chain.now);
-        chain.done.join("|")
+        let groups = frame.blur_groups(&[seg]);
+        let mut chain = String::new();
+        frame.effects(&mut chain, seg, &groups.concat(), "s0");
+        chain
     }
 
     #[test]
@@ -1799,7 +1827,7 @@ mod tests {
         // One after the other: each piece has at most the blurs that show in it.
         let edit = blurs(&[(1.0, 3.0), (2.0, 4.0), (5.0, 6.0), (8.0, 12.0)]);
         let f = frame(&edit);
-        assert_eq!(f.blur_groups(&[0, 1, 2, 3], part), [[0, 1, 2, 3]]);
+        assert_eq!(f.blur_groups(&[part]), [[0, 1, 2, 3]]);
         assert_eq!(
             f.blur_pieces(&[0, 1, 2, 3], part),
             [
@@ -1814,19 +1842,49 @@ mod tests {
             ]
         );
         let chain = drawn(&f, part);
-        assert!(
-            !chain.contains('|') && chain.contains("concat=n=8"),
-            "{chain}"
-        );
-        // All at once: never more than a few in one graph.
+        assert!(chain.contains("concat=n=8"), "{chain}");
+        // All at once: never more than a few in one graph, and the parts joined before.
         let edit = blurs(&[(0.0, 10.0); 10]);
-        let chain = drawn(&frame(&edit), part);
-        let counts: Vec<usize> = chain
-            .split('|')
+        let info: MediaInfo = serde_json::from_value(serde_json::json!({
+            "path": "a.mp4", "size": 1, "duration": 20.0, "width": 1920, "height": 1080,
+            "fps": 60.0, "fps_frac": "60/1", "vcodec": "h264", "pix_fmt": "yuv420p",
+            "bit_depth": 8, "rotation": 0, "hdr": false, "color_trc": "",
+            "color_primaries": "", "color_space": "", "vbitrate": null
+        }))
+        .unwrap();
+        let s = Settings {
+            encoder: "libx264".into(),
+            target_mode: TargetMode::Quality,
+            ..Settings::default()
+        };
+        let segs = [Span::new(0.0, 2.0), Span::new(3.0, 10.0)];
+        let plan = crate::make_edit_plan(&info, &s, None, crate::Trim::NONE, &edit);
+        let built = build_edit_commands(
+            &info,
+            &plan,
+            &s,
+            "o.mp4",
+            &segs,
+            &edit,
+            &[],
+            None,
+            None,
+            false,
+        );
+        let graphs: Vec<&String> = built.cmds[0]
+            .windows(2)
+            .filter(|w| w[0] == "-filter_complex")
+            .map(|w| &w[1])
+            .collect();
+        let counts: Vec<usize> = graphs
+            .iter()
             .map(|g| g.matches("overlay=").count())
             .collect();
-        assert_eq!(counts, [4, 4, 2]);
-        assert!(chain.contains("[s0g1]|[s0g1]fps=60/1"), "{chain}");
+        assert_eq!(counts, [0, 8, 8, 4, 0]);
+        assert!(graphs[1].starts_with("[g0]fps=60/1,split=2[op0][op1];[op0]trim="));
+        assert!(graphs[1].contains("trim=start_frame=120:end_frame=540,setpts=PTS-STARTPTS"));
+        assert!(graphs[3].ends_with("[o0][o1]concat=n=2,fps=60/1[g3]"));
+        assert!(graphs[4].starts_with("[g3]fps=60/1,split=2"));
     }
 
     #[test]
