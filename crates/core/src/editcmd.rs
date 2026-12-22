@@ -278,7 +278,12 @@ impl Frame<'_> {
         let visible = |o: &&(usize, &Overlay)| o.1.span.start < seg.end && o.1.span.end > seg.start;
         let overlays: Vec<(usize, &Overlay)> = self.edit.overlays.iter().enumerate().collect();
         for (i, o) in overlays.iter().filter(visible) {
-            if let OverlayKind::Blur { shape, strength } = o.kind {
+            if let OverlayKind::Blur {
+                shape,
+                strength,
+                feather: _,
+            } = o.kind
+            {
                 self.blur(chain, seg, o, shape, strength, &format!("{tag}b{i}"));
             }
         }
@@ -1140,6 +1145,8 @@ mod tests {
                     bold: false,
                     background: true,
                     font: None,
+                    outline: None,
+                    shadow: None,
                 },
                 span: Span::new(1.0, 2.0),
                 w: 0.0,
@@ -1217,6 +1224,7 @@ mod tests {
     const BLUR: OverlayKind = OverlayKind::Blur {
         shape: BlurShape::Rect,
         strength: 0.5,
+        feather: 0.0,
     };
 
     #[test]
@@ -1288,6 +1296,8 @@ mod tests {
                     regular: regular.clone(),
                     bold: face.cloned(),
                 }),
+                outline: None,
+                shadow: None,
             })
         };
         let gone = dir.path().join("gone.ttf");

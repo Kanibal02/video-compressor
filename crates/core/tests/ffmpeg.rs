@@ -515,6 +515,7 @@ fn edited_encode_and_cut_only() {
     let blur = |shape| OverlayKind::Blur {
         shape,
         strength: 0.5,
+        feather: 0.0,
     };
     let mut edit = Edit {
         cuts: vec![Span::new(2.0, 4.0), Span::new(5.0, 6.5)],
@@ -530,6 +531,8 @@ fn edited_encode_and_cut_only() {
                     bold: true,
                     background: true,
                     font: None,
+                    outline: None,
+                    shadow: None,
                 },
             ),
         ],
@@ -647,6 +650,7 @@ fn a_fade_continues_after_a_cut() {
         kind: OverlayKind::Blur {
             shape: BlurShape::Rect,
             strength: 1.0,
+            feather: 0.0,
         },
         span: Span::new(1.0, 6.0),
         w: 1.0,

@@ -254,7 +254,12 @@ impl Canvas {
             if opacity <= 0.0 {
                 continue;
             }
-            let OverlayKind::Blur { shape, strength } = o.kind else {
+            let OverlayKind::Blur {
+                shape,
+                strength,
+                feather: _,
+            } = o.kind
+            else {
                 continue;
             };
             let on_screen = map.box_rect(o, t);

@@ -64,6 +64,10 @@ pub enum OverlayKind {
         shape: BlurShape,
         /// 0.0 (barely) to 1.0 (unrecognisable). See [`blur_radius`].
         strength: f64,
+        /// How soft the edge is: 0.0 = hard, 1.0 = it only reaches full strength in the
+        /// middle. It softens inwards, the box stays the outer limit. See [`feather_alpha`].
+        #[serde(default)]
+        feather: f64,
     },
     Text {
         /// May hold several lines.
@@ -78,7 +82,32 @@ pub enum OverlayKind {
         /// `None` = Segoe UI.
         #[serde(default)]
         font: Option<TextFont>,
+        #[serde(default)]
+        outline: Option<TextOutline>,
+        #[serde(default)]
+        shadow: Option<TextShadow>,
     },
+}
+
+/// A line around the letters, drawn behind them so it never makes them thinner.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TextOutline {
+    /// How far it reaches out from the letters, as a fraction of the font size (0.05 = 5%).
+    pub width: f64,
+    pub color: [u8; 3],
+}
+
+/// A shadow of the letters and their outline, behind both (and in front of the dark box).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TextShadow {
+    /// Offset to the right and down, as fractions of the font size.
+    pub dx: f64,
+    pub dy: f64,
+    /// Gaussian sigma of its softness as a fraction of the font size; 0.0 = sharp.
+    pub softness: f64,
+    pub color: [u8; 3],
+    /// 0.0 to 1.0, on top of the text's own opacity and fades.
+    pub opacity: f64,
 }
 
 /// The font of a text. The editor finds the files; the export only opens them. A file that is
@@ -168,7 +197,9 @@ pub struct Edit {
     /// before its end. 0.0 = a hard jump. Without a `zoom_span` they do nothing.
     pub zoom_ease_in: f64,
     pub zoom_ease_out: f64,
-    /// Copy the video without re-encoding ("Cut only"). Ignored while there are effects.
+    /// Keep the quality instead of aiming for a size. Without effects the streams are copied
+    /// ("Cut only", [`Edit::is_lossless`]); with effects the video has to be encoded again and
+    /// is encoded so well that the loss isn't visible ([`Edit::is_keep_quality`]).
     pub lossless: bool,
 }
 
@@ -200,6 +231,14 @@ impl Edit {
     /// Really copies the streams: asked for, and nothing changes the picture.
     pub fn is_lossless(&self) -> bool {
         self.lossless && !self.has_effects()
+    }
+}
+
+impl Edit {
+    /// Encoded at visually lossless quality, at the source's size and frame rate, with no size
+    /// target: quality was asked for, but there are effects to draw.
+    pub fn is_keep_quality(&self) -> bool {
+        self.lossless && self.has_effects()
     }
 }
 
@@ -286,6 +325,32 @@ fn view(z: f64, cx: f64, cy: f64) -> (f64, f64, f64) {
     (corner(cx), corner(cy), size)
 }
 
+/// How much of a feathered blur shows at one point of its box, 0.0 to 1.0. `u` and `v` go from
+/// -1.0 to 1.0 across the box's width and height; `aspect` is its width / height in pixels.
+/// Preview and export both build their masks with this.
+pub fn feather_alpha(shape: BlurShape, feather: f64, u: f64, v: f64, aspect: f64) -> f64 {
+    let feather = feather.clamp(0.0, 1.0);
+    // Smooth from 0 at the edge to 1 at `feather` of the way to the middle.
+    let soft = |inside: f64| {
+        if inside < 0.0 {
+            0.0
+        } else if feather <= 0.0 {
+            1.0
+        } else {
+            let x = (inside / feather).min(1.0);
+            x * x * (3.0 - 2.0 * x)
+        }
+    };
+    match shape {
+        // Equally wide on all sides: measured against the shorter side.
+        BlurShape::Rect => {
+            let (w, h) = (aspect.max(1.0), (1.0 / aspect).max(1.0));
+            soft((1.0 - u.abs()) * w) * soft((1.0 - v.abs()) * h)
+        }
+        BlurShape::Ellipse => soft(1.0 - u.hypot(v)),
+    }
+}
+
 /// Gaussian sigma of a blur in pixels of a frame `height` pixels high.
 pub fn blur_radius(strength: f64, height: f64) -> f64 {
     height * (0.004 + 0.036 * strength.clamp(0.0, 1.0))
@@ -342,6 +407,7 @@ mod tests {
             kind: OverlayKind::Blur {
                 shape: BlurShape::Rect,
                 strength: 0.5,
+                feather: 0.0,
             },
             span: Span::new(0.0, 9.0),
             w: 0.1,
@@ -401,6 +467,25 @@ mod tests {
         assert!((o.opacity_at(2.5) - 0.4).abs() < 1e-12);
         assert!((o.opacity_at(3.5) - 0.8).abs() < 1e-12);
         assert!((o.opacity_at(5.0) - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_feather_softens_inwards() {
+        use BlurShape::{Ellipse, Rect};
+        for shape in [Rect, Ellipse] {
+            assert_eq!(feather_alpha(shape, 0.0, 0.9, 0.0, 2.0), 1.0);
+            assert_eq!(feather_alpha(shape, 0.5, 0.0, 0.0, 2.0), 1.0);
+            assert_eq!(feather_alpha(shape, 0.5, 1.0, 0.0, 2.0), 0.0);
+            assert_eq!(feather_alpha(shape, 0.5, 1.1, 0.0, 2.0), 0.0);
+        }
+        // The same distance from the left and from the top edge of a 2:1 box.
+        let (side, top) = (
+            feather_alpha(Rect, 0.5, 0.9, 0.0, 2.0),
+            feather_alpha(Rect, 0.5, 0.0, 0.8, 2.0),
+        );
+        assert!((side - top).abs() < 1e-12 && side > 0.0 && side < 1.0);
+        // Outside the ellipse, inside its box.
+        assert_eq!(feather_alpha(Ellipse, 0.0, 0.9, 0.9, 1.0), 0.0);
     }
 
     #[test]

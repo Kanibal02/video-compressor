@@ -250,6 +250,7 @@ impl Editor {
         let blur = |shape| OverlayKind::Blur {
             shape,
             strength: 0.5,
+            feather: 0.0,
         };
         let mut add = None;
         let half = vec2((ui.available_width() - 6.0) / 2.0, 28.0);
@@ -284,6 +285,8 @@ impl Editor {
                     bold: false,
                     background: false,
                     font: None,
+                    outline: None,
+                    shadow: None,
                 });
             }
             let on = !self.doc.edit.zoom.is_empty();
@@ -350,7 +353,11 @@ impl Editor {
         };
         let fonts = &mut self.fonts;
         match &mut o.kind {
-            OverlayKind::Blur { shape, strength } => {
+            OverlayKind::Blur {
+                shape,
+                strength,
+                feather: _,
+            } => {
                 let picked = ui.horizontal(|ui| {
                     segmented(
                         ui,
@@ -389,6 +396,8 @@ impl Editor {
                 bold,
                 background,
                 font,
+                outline: _,
+                shadow: _,
             } => {
                 let r = ui.add(
                     TextEdit::multiline(text)

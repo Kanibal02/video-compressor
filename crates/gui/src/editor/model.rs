@@ -842,6 +842,7 @@ mod tests {
         OverlayKind::Blur {
             shape: BlurShape::Rect,
             strength: 0.5,
+            feather: 0.0,
         }
     }
 
@@ -1198,6 +1199,8 @@ mod tests {
             bold: false,
             background: false,
             font: None,
+            outline: None,
+            shadow: None,
         };
         d.add_overlay(text, 0.0, &info());
         let (short, full) = cell_label(Some(&i), t, &d.edit).unwrap();
