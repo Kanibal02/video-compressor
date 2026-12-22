@@ -35,6 +35,18 @@ impl Grid {
     pub fn time(&self, i: i64) -> f64 {
         self.offset + i as f64 / self.fps
     }
+
+    /// Where to seek, and how far to shift the time stamps back, so that the first picture a
+    /// decode at `rate` gives is number `i`: half a picture early, so that picking pictures
+    /// gives the same one for the same number wherever a decode starts.
+    pub fn seek_point(&self, i: i64, rate: f64) -> (f64, f64) {
+        let start = self.time(i) - 0.5 / rate;
+        if start > 0.0 {
+            (start, 0.5 / rate)
+        } else {
+            (0.0, 0.0)
+        }
+    }
 }
 
 pub(crate) struct Cache {
@@ -123,7 +135,10 @@ mod tests {
         let g = Grid::new(60.0, 40.0);
         assert_eq!(g.last, 2399);
         assert_eq!(g.index(1.0 + 0.9 / 60.0), 60);
+        assert_eq!(g.seek_point(0, 60.0), (0.0, 0.0));
+        assert_eq!(g.seek_point(60, 60.0), (1.0 - 0.5 / 60.0, 0.5 / 60.0));
         let late = Grid { offset: 0.5, ..g };
+        assert!(late.seek_point(0, 60.0).0 > 0.49);
         assert_eq!(late.index(0.5), 0);
         assert_eq!(late.time(60), 1.5);
     }

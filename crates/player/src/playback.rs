@@ -116,6 +116,8 @@ fn run(shared: &Arc<Shared>, epoch: u64, parts: Vec<Span>, processes: &Arc<Group
     // Wait for the first picture and the first sound, so both start together.
     let mut next: Option<Due> = None;
     let mut primed = output.is_none();
+    // The sound reader has handed over everything it is going to.
+    let mut sound_over = false;
     let waiting = Instant::now();
     while next.is_none() || !primed {
         if lock(&shared.state).epoch != epoch {
@@ -129,7 +131,7 @@ fn run(shared: &Arc<Shared>, epoch: u64, parts: Vec<Span>, processes: &Arc<Group
             }
         }
         if let Some(out) = &mut output {
-            primed = feed(out, &audio, shared);
+            primed = feed(out, &audio, shared, &mut sound_over);
         }
         if waiting.elapsed() > Duration::from_secs(20) {
             break;
@@ -153,14 +155,16 @@ fn run(shared: &Arc<Shared>, epoch: u64, parts: Vec<Span>, processes: &Arc<Group
         let now = Instant::now();
         let clock = match &mut output {
             Some(out) => {
-                feed(out, &audio, shared);
+                feed(out, &audio, shared, &mut sound_over);
                 let played = out.played() as f64 / f64::from(RATE);
                 if played > last_sound.0 {
                     last_sound = (played, now);
                 }
-                // Stuck for a second: the device is gone. Carry on without sound.
-                // (Starved of data, e.g. by a slow disk, is not that.)
-                if now - last_sound.1 > Duration::from_secs(1) && out.busy() {
+                // Stuck for a second with sound queued: the device is gone. Or no sound is
+                // left to move the clock on. Either way carry on without it. (Waiting for a
+                // slow disk is neither.)
+                let gone = now - last_sound.1 > Duration::from_secs(1) && out.busy();
+                if gone || (sound_over && !out.busy()) {
                     base = (played, now);
                     output = None;
                 }
@@ -207,7 +211,9 @@ fn run(shared: &Arc<Shared>, epoch: u64, parts: Vec<Span>, processes: &Arc<Group
             state.position = source_at(&parts, clock);
             if let Some(due) = show {
                 state.shown = Some(due.frame.clone());
-                keep(&mut state, skipped.into_iter().chain([due]));
+                if state.grid.offset == grid.offset {
+                    keep(&mut state, skipped.into_iter().chain([due]));
+                }
             }
         }
         if changed {
@@ -236,8 +242,8 @@ fn finish(shared: &Shared, epoch: u64, frame: Option<Arc<Frame>>, error: Option<
 }
 
 /// Moves sound from the reader into free device buffers. True once the device's queue is
-/// full or there is nothing more to put in.
-fn feed(out: &mut Output, audio: &Receiver<Vec<u8>>, shared: &Shared) -> bool {
+/// full or there is nothing more to put in; `over` is set in the latter case.
+fn feed(out: &mut Output, audio: &Receiver<Vec<u8>>, shared: &Shared, over: &mut bool) -> bool {
     let volume = f32::from_bits(shared.volume.load(std::sync::atomic::Ordering::Relaxed));
     while out.has_room() {
         match audio.try_recv() {
@@ -246,7 +252,10 @@ fn feed(out: &mut Output, audio: &Receiver<Vec<u8>>, shared: &Shared) -> bool {
                 out.write(&chunk);
             }
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => return true,
+            Err(TryRecvError::Disconnected) => {
+                *over = true;
+                return true;
+            }
         }
     }
     true
@@ -279,12 +288,10 @@ fn read_video(
     let spawn = |part: &Span| -> Option<(Proc, u8)> {
         let level = shared.decoder.level();
         let mut job = Job::new(shared.size, level);
-        let first = grid.index(part.start);
-        if !aligned {
+        if aligned {
+            (job.start, job.shift) = grid.seek_point(grid.index(part.start), rate);
+        } else {
             job.start = part.start;
-        } else if first > 0 {
-            job.shift = 0.5 / rate;
-            job.start = grid.time(first) - job.shift;
         }
         job.rate = Some(format!("{rate}"));
         job.count = count(part, rate);

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use vidcomp_core::process::command;
 
+use crate::cache::Grid;
 use crate::ffmpeg::{Decoder, Job, fit, lock};
 use crate::{Frame, Shared};
 
@@ -48,7 +49,10 @@ pub(crate) fn keyframes(shared: &Shared) {
     // A video stream that starts after the sound moves the whole frame grid.
     let first = keys[0];
     if first.abs() > 0.5 / state.grid.fps {
-        state.grid.offset = first;
+        state.grid = Grid {
+            offset: first,
+            ..Grid::new(state.grid.fps, shared.info.duration - first)
+        };
         state.cache.clear();
         let index = state.grid.index(state.position);
         shared.want(&mut state, index, Duration::ZERO);

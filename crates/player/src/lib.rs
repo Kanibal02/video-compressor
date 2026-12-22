@@ -180,7 +180,7 @@ impl Player {
 
     /// Moves by whole frames of the source (negative = back), pausing playback.
     pub fn step(&mut self, frames: i32) {
-        self.pause_without_decoding();
+        self.pause();
         let t = {
             let state = lock(&self.shared.state);
             let index = state.grid.index(state.position) + i64::from(frames);
@@ -218,10 +218,6 @@ impl Player {
         // A moment for the stopped playback to hand over the pictures it had read ahead.
         self.shared
             .want(&mut state, index, Duration::from_millis(30));
-    }
-
-    fn pause_without_decoding(&mut self) {
-        stop(&mut lock(&self.shared.state));
     }
 
     pub fn is_playing(&self) -> bool {
@@ -376,12 +372,7 @@ fn seek_thread(shared: &Shared) {
 fn decode_run(shared: &Shared, grid: Grid, target: i64, from: i64, to: i64) {
     let level = shared.decoder.level();
     let mut job = Job::new(shared.size, level);
-    // Start half a frame early and shift back, so that picking pictures on the grid gives
-    // the same picture for the same number, wherever a run starts.
-    if from > 0 {
-        job.shift = 0.5 / grid.fps;
-        job.start = grid.time(from) - job.shift;
-    }
+    (job.start, job.shift) = grid.seek_point(from, grid.fps);
     job.rate = Some(format!("{}", grid.fps));
     job.count = (to - from + 1) as u64;
     let Some(mut proc) = shared.processes.spawn(&job.command(&shared.info, false)) else {
@@ -470,7 +461,7 @@ fn decode_run(shared: &Shared, grid: Grid, target: i64, from: i64, to: i64) {
     }
     if got == 0 {
         // Right at the end a video can simply be shorter than its file.
-        let near_end = target as f64 > grid.last as f64 - grid.fps;
+        let near_end = target > 0 && target as f64 > grid.last as f64 - grid.fps;
         if !near_end && shared.decoder.fall_back_from(level) {
             log::info!("preview decoding falls back: {complaint}");
             shared.want(&mut state, target, Duration::ZERO);

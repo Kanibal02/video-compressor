@@ -104,7 +104,7 @@ impl Proc {
                         if let Some(t) = showinfo_time(&text) {
                             let _ = tx.send(t);
                         } else if !text.contains("showinfo") {
-                            last.push_back(text.trim().to_owned());
+                            last.push_back(plain(text.trim()).to_owned());
                             if last.len() > 3 {
                                 last.pop_front();
                             }
@@ -140,6 +140,14 @@ impl Proc {
             .take()
             .and_then(|t| t.join().ok())
             .unwrap_or_default()
+    }
+}
+
+/// An ffmpeg message without its `[part @ address]` prefix, fit to be shown.
+fn plain(line: &str) -> &str {
+    match line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+        Some((_, rest)) => rest,
+        None => line,
     }
 }
 
@@ -207,7 +215,7 @@ pub(crate) struct Job {
     pub rate: Option<String>,
     pub size: (u32, u32),
     pub level: u8,
-    /// Decode keyframes only.
+    /// Decode keyframes only, starting with the one at or before `start`.
     pub keyframes_only: bool,
     /// Extra filter in front of the scaling.
     pub select: Option<String>,
@@ -253,7 +261,8 @@ impl Job {
             cmd.args(["-threads", "4"]);
         }
         if self.keyframes_only {
-            cmd.args(["-skip_frame", "nokey"]);
+            // An exact seek would throw that keyframe away for being early.
+            cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
         }
         if self.start > 0.0 {
             cmd.arg("-ss").arg(format!("{:.6}", self.start));
