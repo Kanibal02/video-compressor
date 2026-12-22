@@ -1055,6 +1055,8 @@ fn shortcut_list(r: &Response) {
                     .color(theme::TEXT_BRIGHT),
             );
             ui.add_space(2.0);
+            // Close together: all of it has to fit the smallest window.
+            ui.spacing_mut().interact_size.y = 17.0;
             egui::Grid::new("editor shortcuts")
                 .num_columns(2)
                 .spacing([16.0, 3.0])

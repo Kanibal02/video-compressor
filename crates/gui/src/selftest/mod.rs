@@ -330,8 +330,8 @@ fn main_script() -> Vec<Step> {
     s.extend(shot("trim_dialog"));
     s.extend(click("trim_ok"));
     s.extend([Wait(0.4), log("after_trim")]);
-    // Double-click on a trim cell opens the editor; Esc closes it.
-    s.extend(double_click("trim1"));
+    // The button in a row opens the editor; Esc closes it.
+    s.extend(click("trim1"));
     s.push(Do(Cmd::Expect("view.editor", "true", true)));
     s.extend(shot("trim_double_click"));
     s.extend([

@@ -445,7 +445,8 @@ fn draw(font: FontData, text: &str, pixels_per_point: f32) -> Option<ColorImage>
     // drawing is for damaged files that only look like fonts.
     skrifa::FontRef::from_index(font.bytes(), font.index).ok()?;
     let text = text.to_owned();
-    std::panic::catch_unwind(move || draw_checked(font, text, pixels_per_point)).ok()?
+    let work = move || draw_checked(font, text, pixels_per_point);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok()?
 }
 
 fn draw_checked(font: FontData, text: String, pixels_per_point: f32) -> Option<ColorImage> {
@@ -545,7 +546,7 @@ mod tests {
         assert!(
             a.width() > 40 && (10..24).contains(&a.height()),
             "{:?}",
-            a.size()
+            a.resolution()
         );
         assert_ne!(a, b);
     }

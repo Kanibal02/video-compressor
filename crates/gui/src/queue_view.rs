@@ -27,7 +27,7 @@ const ROW_HEIGHT: f32 = 32.0;
 const FILE_MIN: f32 = 120.0;
 /// Preferred and minimum widths of the other columns (Source .. Result).
 const COL_PREF: [f32; 5] = [172.0, 200.0, 122.0, 130.0, 105.0];
-const COL_MIN: [f32; 5] = [56.0, 66.0, 74.0, 78.0, 56.0];
+const COL_MIN: [f32; 5] = [60.0, 70.0, 68.0, 78.0, 54.0];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueueAction {
@@ -315,7 +315,8 @@ impl QueueView {
                     .strong()
                     .color(theme::TEXT_BRIGHT),
             );
-            if count > 0 {
+            // In the narrowest window the buttons need the room.
+            if count > 0 && ui.available_width() > 64.0 {
                 let files = if count == 1 { "file" } else { "files" };
                 ui.label(
                     RichText::new(format!("{count} {files}"))
