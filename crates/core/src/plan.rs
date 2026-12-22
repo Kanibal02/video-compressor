@@ -345,7 +345,8 @@ pub fn make_edit_plan(
         return make_plan(info, s, complexity, trim);
     }
     let segs = segments(info, trim, edit);
-    let dur = edited_duration(&segs);
+    // An empty sum of floats is -0.
+    let dur = edited_duration(&segs) + 0.0;
     if segs.is_empty() || edit.is_lossless() {
         let audio: u64 = info.audio.iter().filter_map(|a| a.bitrate).sum();
         let total = info.size as f64 * 8.0 / 1000.0 / py_max(0.1, info.duration);
@@ -617,6 +618,42 @@ mod tests {
                 bitrate: Some(160_000),
             }],
         }
+    }
+
+    #[test]
+    fn edited_plans() {
+        let i = info(1920, 1080, "60/1");
+        let cut = |a, b| Edit {
+            cuts: vec![crate::edit::Span::new(a, b)],
+            ..Default::default()
+        };
+        // Small enough to be copied, but not once something is cut out.
+        let s = Settings {
+            target_size: 500.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            make_plan(&i, &s, None, Trim::NONE),
+            make_edit_plan(&i, &s, None, Trim::NONE, &Edit::default())
+        );
+        assert_eq!(make_plan(&i, &s, None, Trim::NONE).action, Action::Copy);
+        let p = make_edit_plan(&i, &s, None, Trim::NONE, &cut(10.0, 25.0));
+        assert_eq!((p.action, p.duration), (Action::Encode, 45.0));
+
+        let mut only = cut(10.0, 25.0);
+        only.lossless = true;
+        let p = make_edit_plan(&i, &s, None, Trim::NONE, &only);
+        assert_eq!((p.action, p.duration), (Action::Cut, 45.0));
+        assert_eq!(p.summary(), "cut only · no re-encode");
+        assert_eq!(p.target_bytes, None);
+        let est = p.est_bytes().unwrap() as f64;
+        assert!((est / 75e6 - 1.0).abs() < 0.01, "{est}");
+        let out = crate::output_path_for(&i, &p, &s, None);
+        assert!(out.ends_with("clip_cut.mp4"), "{out}");
+
+        let p = make_edit_plan(&i, &s, None, Trim::NONE, &cut(0.0, 99.0));
+        assert_eq!(p.duration, 0.0);
+        assert_eq!(p.notes, ["everything is cut away"]);
     }
 
     #[test]

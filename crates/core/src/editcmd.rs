@@ -286,9 +286,11 @@ impl Frame<'_> {
             return;
         }
         let z = keyed(|k| k.zoom, &clock);
+        // The last term undoes the filter's own offset, which moved the picture by zoom - 1
+        // pixels up and left (measured on a test pattern).
         let edge = |full: &str, pick: fn(&ZoomKey) -> f64, far: bool| {
             format!(
-                "'st(0,1/clip({z},1,{MAX_ZOOM}));{full}*(clip({}-ld(0)/2,0,1-ld(0)){})'",
+                "'st(0,1/clip({z},1,{MAX_ZOOM}));{full}*(clip({}-ld(0)/2,0,1-ld(0)){})-(1-ld(0))'",
                 keyed(pick, &clock),
                 if far { "+ld(0)" } else { "" }
             )
@@ -701,4 +703,94 @@ pub(crate) fn build_edit_commands(
         info, plan, s, video_kbps, gpu, &inp, &silent, &full, &amap, &acodec, out_path,
     );
     EditCommands { cmds, files }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::PosKey;
+
+    #[test]
+    fn keys_become_a_flat_sum() {
+        let keys = [(2.0, 0.2), (4.0, 0.6), (9.0, 0.6)];
+        assert_eq!(
+            keyed_expr(&keys, 1.0, 5.0, "t"),
+            "lt(t,1.000000)*0.200000\
+             +gte(t,1.000000)*lt(t,3.000000)*(0.200000+(t-1.000000)*0.200000)\
+             +gte(t,3.000000)*lt(t,8.000000)*(0.600000+(t-3.000000)*0.000000)\
+             +gte(t,8.000000)*0.600000"
+        );
+        // Before the first and after the last key the value holds.
+        assert_eq!(keyed_expr(&keys, 0.0, 1.5, "t"), "0.200000");
+        assert_eq!(keyed_expr(&keys, 5.0, 2.0, "t"), "0.600000");
+        assert_eq!(keyed_expr(&[(0.0, -0.5)], 5.0, 2.0, "t"), "(-0.500000)");
+    }
+
+    #[test]
+    fn close_parts_share_an_input() {
+        let parts = |n: usize| -> Vec<Span> {
+            (0..n)
+                .map(|i| Span::new(i as f64 * 2.0, i as f64 * 2.0 + 1.0))
+                .collect()
+        };
+        assert_eq!(group_inputs(&parts(3)), [0..1, 1..2, 2..3]);
+        let many = group_inputs(&parts(40));
+        assert_eq!(many.len(), MAX_INPUTS);
+        assert_eq!((many[0].start, many[MAX_INPUTS - 1].end), (0, 40));
+        assert!(many.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    #[test]
+    fn the_mask_is_an_ellipse() {
+        let m = ellipse_mask(40, 20);
+        let px = &m[m.len() - 800..];
+        assert!(m.starts_with(b"P5\n40 20\n255\n"));
+        assert_eq!((px[0], px[10 * 40 + 20]), (0, 255));
+        let area = px.iter().map(|p| f64::from(*p) / 255.0).sum::<f64>();
+        assert!((area / 800.0 - std::f64::consts::FRAC_PI_4).abs() < 0.01);
+    }
+
+    #[test]
+    fn typed_text_never_reaches_the_command_line() {
+        let edit = Edit {
+            overlays: vec![Overlay {
+                id: 1,
+                kind: OverlayKind::Text {
+                    text: "it's 100%: [x];\r\n{y}\n".into(),
+                    size: 0.1,
+                    color: [255, 0, 16],
+                    bold: false,
+                    background: true,
+                },
+                span: Span::new(1.0, 2.0),
+                w: 0.0,
+                h: 0.0,
+                keys: vec![PosKey {
+                    t: 0.0,
+                    x: 0.5,
+                    y: 0.5,
+                }],
+            }],
+            ..Edit::default()
+        };
+        let frame = Frame {
+            edit: &edit,
+            work: (1280, 720),
+            out: (1280, 720),
+            fmt: "yuv420p",
+            ten: false,
+            rate: "60/1",
+            white: 1.0,
+        };
+        let mut chain = String::new();
+        frame.effects(&mut chain, Span::new(0.0, 5.0), "s0");
+        assert!(!chain.contains("100%"), "{chain}");
+        assert!(chain.contains("textfile=text0.txt:expansion=none:fontsize=72.00"));
+        assert!(chain.contains("fontcolor=0xff0010"));
+        assert_eq!(frame.files()[0].1, b"it's 100%: [x];\n{y}");
+        // Not visible in this part: no filter at all.
+        let mut chain = String::new();
+        frame.effects(&mut chain, Span::new(2.0, 5.0), "s0");
+        assert_eq!(chain, ",format=yuv420p");
+    }
 }
