@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use vidcomp_core::{
     Calibration, CancelToken, Edit, EncoderSpec, MediaInfo, Plan, Settings, Trim,
-    analyze_complexity, available_encoders, cached_available_encoders, encode, make_plan,
-    nvenc_load, output_path_for, prewarm_tools, probe,
+    analyze_complexity, analyze_segments, available_encoders, cached_available_encoders,
+    encode_edit, make_edit_plan, nvenc_load, output_path_for, prewarm_tools, probe, segments,
 };
 
 use crate::job::{Job, JobId, JobStatus, JobView};
@@ -81,6 +81,7 @@ struct ReplanItem {
     info: Arc<MediaInfo>,
     complexity: Option<f64>,
     trim: Trim,
+    edit: Arc<Edit>,
     plan: Option<Arc<Plan>>,
 }
 
@@ -89,6 +90,7 @@ impl ReplanItem {
         job.wants_plan()
             && !job.in_run
             && job.trim == self.trim
+            && (Arc::ptr_eq(&job.edit, &self.edit) || job.edit == self.edit)
             && job.complexity.map(f64::to_bits) == self.complexity.map(f64::to_bits)
             && job
                 .info
@@ -113,7 +115,9 @@ impl Replan {
         let s = &self.settings;
         for item in &mut self.items {
             let cx = if s.smart_probe { item.complexity } else { None };
-            item.plan = Some(Arc::new(make_plan(&item.info, s, cx, item.trim)));
+            item.plan = Some(Arc::new(make_edit_plan(
+                &item.info, s, cx, item.trim, &item.edit,
+            )));
         }
     }
 }
@@ -141,7 +145,12 @@ impl State {
         let ids: Vec<JobId> = self
             .jobs
             .iter()
-            .filter(|j| j.info.is_some() && j.complexity.is_none() && j.probes_pending == 0)
+            .filter(|j| {
+                j.info.is_some()
+                    && j.uses_complexity()
+                    && j.complexity.is_none()
+                    && j.probes_pending == 0
+            })
             .map(|j| j.id)
             .collect();
         for id in ids {
@@ -208,6 +217,7 @@ impl State {
                     info: Arc::clone(j.info.as_ref()?),
                     complexity: j.complexity,
                     trim: j.trim,
+                    edit: Arc::clone(&j.edit),
                     plan: None,
                 })
             })
@@ -433,14 +443,14 @@ fn analyse(sh: &Shared, id: JobId) {
             if probe_now {
                 job.probes_pending += 1;
             }
-            probe_now.then_some((info, job.trim, job.probe_gen))
+            probe_now.then(|| (info, job.trim, Arc::clone(&job.edit), job.probe_gen))
         }
     };
     st.refresh(id);
     drop(st);
     sh.changed_now();
-    if let Some((info, trim, generation)) = inline {
-        measure_complexity(sh, id, &info, trim, generation);
+    if let Some((info, trim, edit, generation)) = inline {
+        measure_complexity(sh, id, &info, trim, &edit, generation);
     }
 }
 
@@ -456,20 +466,30 @@ fn complexity_task(sh: &Shared, id: JobId) {
         sh.changed_now();
         return;
     };
-    let (trim, generation) = (job.trim, job.probe_gen);
+    let (trim, edit, generation) = (job.trim, Arc::clone(&job.edit), job.probe_gen);
     drop(st);
     sh.changed_now();
-    measure_complexity(sh, id, &info, trim, generation);
+    measure_complexity(sh, id, &info, trim, &edit, generation);
 }
 
-/// Runs the (blocking) probe and stores the result unless the trim changed meanwhile.
+/// Runs the (blocking) probe and stores the result unless the trim or the cuts changed
+/// meanwhile.
 /// Skipped once the queue is shutting down: Drop waits for this thread, and a probe can't
 /// be interrupted once started.
-fn measure_complexity(sh: &Shared, id: JobId, info: &MediaInfo, trim: Trim, generation: u64) {
+fn measure_complexity(
+    sh: &Shared,
+    id: JobId,
+    info: &MediaInfo,
+    trim: Trim,
+    edit: &Edit,
+    generation: u64,
+) {
     let cx = if sh.lock().shutdown {
         None
-    } else {
+    } else if edit.is_empty() {
         analyze_complexity(info, trim)
+    } else {
+        analyze_segments(info, &segments(info, trim, edit))
     };
     let mut st = sh.lock();
     let Some(job) = st.job_mut(id) else { return };
@@ -570,27 +590,28 @@ fn run_one(sh: &Shared, id: JobId, s: &Settings, reserved: &Mutex<HashSet<String
         }
     }
     let Some(job) = st.job_mut(id) else { return };
-    if s.smart_probe && job.complexity.is_none() {
+    if s.smart_probe && job.uses_complexity() && job.complexity.is_none() {
         job.stage = "Analysing".into();
         job.probes_pending += 1;
-        let (trim, generation) = (job.trim, job.probe_gen);
+        let (trim, edit, generation) = (job.trim, Arc::clone(&job.edit), job.probe_gen);
         drop(st);
         sh.changed_now();
-        measure_complexity(sh, id, &info, trim, generation);
+        measure_complexity(sh, id, &info, trim, &edit, generation);
         st = sh.lock();
     }
     if stop(&st) {
         return;
     }
     let Some(job) = st.job(id) else { return };
-    let (trim, cx) = (job.trim, job.complexity);
+    let (trim, edit, cx) = (job.trim, Arc::clone(&job.edit), job.complexity);
     drop(st);
 
-    let plan = Arc::new(make_plan(
+    let plan = Arc::new(make_edit_plan(
         &info,
         s,
         if s.smart_probe { cx } else { None },
         trim,
+        &edit,
     ));
     let out = {
         let mut reserved = reserved.lock().unwrap_or_else(|e| e.into_inner());
@@ -625,12 +646,13 @@ fn run_one(sh: &Shared, id: JobId, s: &Settings, reserved: &Mutex<HashSet<String
         drop(st);
         sh.changed_progress();
     };
-    let result = encode(
+    let result = encode_edit(
         &info,
         &plan,
         s,
         &out,
         trim,
+        &edit,
         &sh.calibration,
         Some(&mut on_progress),
         Some(&token),
@@ -881,19 +903,27 @@ impl Queue {
         if job.status.is_busy() || job.info.is_none() {
             return false;
         }
+        let edited = edit.is_some();
+        let edit = edit.unwrap_or_else(|| Arc::clone(&job.edit));
+        // Moving a text or a blur keeps the parts that were measured.
+        let measured = edited
+            && job.trim == trim
+            && job.edit.cuts == edit.cuts
+            && (job.complexity.is_some() || job.probes_pending > 0);
         job.trim = trim;
-        if let Some(edit) = edit {
-            job.edit = edit;
+        job.edit = edit;
+        let measure = !measured && job.uses_complexity();
+        if !measured {
+            job.complexity = None;
+            job.probe_gen += 1;
         }
-        job.complexity = None;
-        job.probe_gen += 1;
         if job.status.is_finished() {
             job.status = JobStatus::Ready;
             job.result = None;
             job.error = "".into();
             job.progress = 0.0;
         }
-        if smart_probe {
+        if smart_probe && measure {
             st.queue_complexity(id);
         }
         st.refresh(id);
@@ -1220,6 +1250,7 @@ fn normalise(file: &Path) -> (Arc<Path>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vidcomp_core::Span;
 
     fn shared_with(job: Job, settings: Settings, shutdown: bool) -> Arc<Shared> {
         Arc::new(Shared {
@@ -1326,7 +1357,7 @@ mod tests {
     fn want(st: &State, id: JobId, s: &Settings) -> Plan {
         let job = st.job(id).unwrap();
         let cx = if s.smart_probe { job.complexity } else { None };
-        make_plan(job.info.as_ref().unwrap(), s, cx, job.trim)
+        make_edit_plan(job.info.as_ref().unwrap(), s, cx, job.trim, &job.edit)
     }
 
     /// The three-step settings change gives the same plans as the locked one, and rows
@@ -1362,7 +1393,14 @@ mod tests {
         st.job_mut(5).unwrap().complexity = Some(0.02);
         st.refresh(5);
         let measured = plan_of(&st, 5);
+        let cut = Edit {
+            cuts: vec![Span::new(3.0, 7.0)],
+            ..Edit::default()
+        };
+        st.job_mut(6).unwrap().edit = Arc::new(cut);
+        st.refresh(6);
         st.finish_settings(replan);
+        assert_eq!(plan_of(&st, 6).unwrap().duration, 62.0);
 
         for id in [1, 6] {
             assert_eq!(*plan_of(&st, id).unwrap(), want(&st, id, &new), "row {id}");

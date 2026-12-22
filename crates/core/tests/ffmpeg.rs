@@ -467,3 +467,100 @@ fn parallel_encodes_to_one_name_get_separate_files() {
     }
     assert!(part_files(&out_dir).is_empty());
 }
+
+/// Two cuts, an effect of each kind and "cut only", on a real file.
+#[test]
+fn edited_encode_and_cut_only() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = make_clip(tmp.path(), "edit me.mp4", "640x360", 9);
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_mode: TargetMode::Quality,
+        speed: 1,
+        ..Default::default()
+    };
+    let calib = Calibration::new();
+    let run = |edit: &Edit, name: &str| {
+        let plan = make_edit_plan(&info, &s, None, Trim::NONE, edit);
+        let out = tmp.path().join(name).to_string_lossy().into_owned();
+        encode_edit(&info, &plan, &s, &out, Trim::NONE, edit, &calib, None, None)
+            .map(|r| (plan, probe(Path::new(&r.output)).unwrap()))
+    };
+    let overlay = |id, kind| Overlay {
+        id,
+        kind,
+        span: Span::new(0.0, 9.0),
+        w: 0.3,
+        h: 0.3,
+        keys: vec![
+            PosKey {
+                t: 1.0,
+                x: 0.0,
+                y: 0.5,
+            },
+            PosKey {
+                t: 5.0,
+                x: 0.9,
+                y: 0.5,
+            },
+        ],
+    };
+    let blur = |shape| OverlayKind::Blur {
+        shape,
+        strength: 0.5,
+    };
+    let mut edit = Edit {
+        cuts: vec![Span::new(2.0, 4.0), Span::new(5.0, 6.5)],
+        overlays: vec![
+            overlay(1, blur(BlurShape::Rect)),
+            overlay(2, blur(BlurShape::Ellipse)),
+            overlay(
+                3,
+                OverlayKind::Text {
+                    text: "it's 100%: [a];\nb".into(),
+                    size: 0.1,
+                    color: [255, 255, 0],
+                    bold: true,
+                    background: true,
+                },
+            ),
+        ],
+        zoom: vec![
+            ZoomKey {
+                t: 0.0,
+                zoom: 1.0,
+                x: 0.5,
+                y: 0.5,
+            },
+            ZoomKey {
+                t: 5.0,
+                zoom: 2.0,
+                x: 0.2,
+                y: 0.8,
+            },
+        ],
+        lossless: true,
+    };
+    // Effects win over "cut only".
+    let (plan, out) = run(&edit, "effects.mp4").unwrap();
+    assert_eq!(plan.action, Action::Encode);
+    assert!((out.duration - 5.5).abs() < 0.04, "{}", out.duration);
+    assert_eq!(out.audio.len(), 1);
+
+    edit.overlays.clear();
+    edit.zoom.clear();
+    let (plan, out) = run(&edit, "cut.mp4").unwrap();
+    assert_eq!(plan.action, Action::Cut);
+    assert_eq!(out.vcodec, info.vcodec);
+    // Every part may start up to one keyframe distance (250 frames here) early.
+    assert!(out.duration >= 5.4, "{}", out.duration);
+
+    edit.cuts = vec![Span::new(0.0, 10.0)];
+    let err = run(&edit, "nothing.mp4").unwrap_err();
+    assert!(err.to_string().contains("Nothing is left"), "{err}");
+    assert!(part_files(tmp.path()).is_empty());
+}

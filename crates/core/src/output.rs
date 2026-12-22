@@ -36,6 +36,9 @@ fn sanitize(name: &str) -> String {
 /// files that exist; the first free `stem (N).ext` is used instead. The chosen path is
 /// added to `reserve`.
 ///
+/// A "Cut only" plan ([`Action::Cut`]) ignores the template: source name plus `_cut`, in
+/// the source's container where that can take it, else mkv.
+///
 /// Two deliberate differences from Python: reservations count even with overwrite on
 /// (overwrite replaces files from before the run, it never lets two jobs of one run write
 /// the same name), and on Windows they compare case-insensitively with `/` equal to `\`,
@@ -51,7 +54,9 @@ pub fn output_path_for(
 ) -> String {
     let (src_dir, base) = pypath::split(&info.path);
     let stem = pypath::splitext(base).0;
-    let ext = if plan.action == Action::Encode {
+    let ext = if plan.action == Action::Cut {
+        format!(".{}", crate::cutonly::container_ext(&info.path))
+    } else if plan.action == Action::Encode {
         format!(".{}", s.container)
     } else {
         let src_ext = pypath::splitext(base).1.trim_start_matches('.');
@@ -81,8 +86,12 @@ pub fn output_path_for(
     } else {
         s.name_template.as_str()
     };
-    let name =
-        pystr_format::format(template, &tokens).unwrap_or_else(|_| format!("{stem}_{target}"));
+    let name = if plan.action == Action::Cut {
+        // The template is about target, size and codec, none of which a cut changes.
+        format!("{stem}_cut")
+    } else {
+        pystr_format::format(template, &tokens).unwrap_or_else(|_| format!("{stem}_{target}"))
+    };
     let name = sanitize(&name);
     let name = match py_strip(&name) {
         "" => stem.to_string(),

@@ -13,6 +13,9 @@ use serde::Serialize;
 
 use crate::calibration::Calibration;
 use crate::command::{build_commands, use_gpu_decode};
+use crate::cutonly;
+use crate::edit::{Edit, Span, segments};
+use crate::editcmd;
 use crate::encoders::Family;
 use crate::error::{Error, Result};
 use crate::partfile::{self, PartFile};
@@ -272,6 +275,25 @@ pub fn encode(
     out_path: &str,
     trim: Trim,
     calib: &Calibration,
+    cb: Option<&mut ProgressFn<'_>>,
+    token: Option<&CancelToken>,
+) -> Result<EncodeResult> {
+    let edit = Edit::default();
+    encode_edit(info, plan, s, out_path, trim, &edit, calib, cb, token)
+}
+
+/// Like [`encode`] for a job with an [`Edit`]: cuts, effects and "Cut only". `plan` must
+/// come from [`crate::make_edit_plan`] with the same `trim` and `edit`. With an empty edit
+/// this is exactly [`encode`]. Fails when nothing of the video is kept.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_edit(
+    info: &MediaInfo,
+    plan: &Plan,
+    s: &Settings,
+    out_path: &str,
+    trim: Trim,
+    edit: &Edit,
+    calib: &Calibration,
     mut cb: Option<&mut ProgressFn<'_>>,
     token: Option<&CancelToken>,
 ) -> Result<EncodeResult> {
@@ -287,6 +309,24 @@ pub fn encode(
             ..info.clone()
         };
         &abs_info
+    };
+    let segs = if edit.is_empty() {
+        Vec::new()
+    } else {
+        segments(info, trim, edit)
+    };
+    if !edit.is_empty() && segs.is_empty() {
+        return Err(Error::Encode(
+            "Nothing is left of this video: the cuts remove all of it. Bring a part back in \
+             the editor."
+                .into(),
+        ));
+    }
+    // One part and no effects is a plain trim, which the normal commands handle.
+    let (trim, build_edit) = match segs.as_slice() {
+        [] => (trim, false),
+        [one] if !edit.has_effects() => (part_trim(info, *one), false),
+        _ => (trim, true),
     };
     if let Some(dir) = Path::new(&out_path).parent() {
         std::fs::create_dir_all(dir)?;
@@ -320,7 +360,36 @@ pub fn encode(
         });
     }
 
-    let mut s = crate::apply_turbo(s);
+    if plan.action == Action::Cut {
+        let mut dir = tempfile::Builder::new();
+        dir.prefix("vidcomp_");
+        // Next to the output: the parts are as big as it, too much for a small system drive.
+        let work = match Path::new(&out_path).parent() {
+            Some(parent) => dir.tempdir_in(parent)?,
+            None => dir.tempdir()?,
+        };
+        let tmp_out = part.path().to_string_lossy().into_owned();
+        cutonly::cut(info, s, &segs, &tmp_out, work.path(), cb, token)?;
+        let size = std::fs::metadata(&tmp_out)?.len();
+        part.finish(Path::new(&out_path))?;
+        let elapsed = t0.elapsed().as_secs_f64();
+        return Ok(EncodeResult {
+            output: out_path,
+            size,
+            attempts: 1,
+            elapsed,
+            speed: if elapsed > 0.0 {
+                plan.duration / elapsed
+            } else {
+                0.0
+            },
+            over_target: false,
+            gpu_fallback: false,
+            requested_kbps: None,
+        });
+    }
+
+    let mut s = crate::apply_turbo(&editcmd::effective_settings(s, segs.len()));
     let enc = s.encoder_spec();
     let tmp_out = part.path().to_string_lossy().into_owned();
     // Removed when dropped, on success and on every error path.
@@ -346,7 +415,24 @@ pub fn encode(
         attempt = a;
         let mut busy_waits = BUSY_WAITS.iter();
         loop {
-            let cmds = build_commands(info, plan, &s, &tmp_out, trim, vk, Some(gpu));
+            let cmds = if build_edit {
+                let built = editcmd::build_edit_commands(
+                    info,
+                    plan,
+                    &s,
+                    &tmp_out,
+                    &segs,
+                    edit,
+                    vk,
+                    Some(gpu),
+                );
+                for (name, bytes) in &built.files {
+                    std::fs::write(work.path().join(name), bytes)?;
+                }
+                built.cmds
+            } else {
+                build_commands(info, plan, &s, &tmp_out, trim, vk, Some(gpu))
+            };
             let msg = match run_commands(
                 &cmds,
                 plan.duration,
@@ -425,6 +511,18 @@ pub fn encode(
         gpu_fallback,
         requested_kbps: vk,
     })
+}
+
+/// The trim that keeps one part. A hair early (see [`editcmd::LEAD`]) where an edge isn't
+/// the source's own: the commands round to milliseconds, which could lose the first frame.
+fn part_trim(info: &MediaInfo, part: Span) -> Trim {
+    let start = (part.start - editcmd::LEAD).max(0.0);
+    let end = if part.end < info.duration - 0.01 {
+        part.end - editcmd::LEAD
+    } else {
+        part.end
+    };
+    Trim::new(Some(start), Some(end))
 }
 
 /// Waits between retries when no NVENC session could be opened (about 30 s in all).

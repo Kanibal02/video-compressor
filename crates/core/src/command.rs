@@ -112,7 +112,7 @@ fn cuda_interp_algo(scaler: Scaler) -> u32 {
     }
 }
 
-fn video_filters(
+pub(crate) fn video_filters(
     info: &MediaInfo,
     plan: &Plan,
     s: &Settings,
@@ -218,7 +218,7 @@ fn video_filters(
     chain.join(",")
 }
 
-fn push(a: &mut Vec<String>, items: &[&str]) {
+pub(crate) fn push(a: &mut Vec<String>, items: &[&str]) {
     a.extend(items.iter().map(|s| s.to_string()));
 }
 
@@ -376,7 +376,11 @@ fn video_codec_args(
 }
 
 /// (map + filter args, codec args)
-fn audio_args(info: &MediaInfo, plan: &Plan, s: &Settings) -> (Vec<String>, Vec<String>) {
+pub(crate) fn audio_args(
+    info: &MediaInfo,
+    plan: &Plan,
+    s: &Settings,
+) -> (Vec<String>, Vec<String>) {
     if plan.audio_streams == 0 {
         return (Vec::new(), vec!["-an".into()]);
     }
@@ -470,23 +474,8 @@ pub fn build_commands(
     let s = apply_turbo(s);
     let enc = s.encoder_spec();
     let gpu_decode = gpu_decode.unwrap_or_else(|| use_gpu_decode(info, &s, enc));
-    let vk = video_kbps.or(plan.video_kbps);
     let (start, end) = trim_bounds(info, trim);
 
-    let mut base: Vec<String> = vec![tools::ffmpeg_path().to_string_lossy().into_owned()];
-    push(
-        &mut base,
-        &[
-            "-hide_banner",
-            "-nostdin",
-            "-y",
-            "-loglevel",
-            "error",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-        ],
-    );
     let mut inp: Vec<String> = Vec::new();
     if gpu_decode {
         push(
@@ -525,6 +514,46 @@ pub fn build_commands(
     if !vf.is_empty() {
         push(&mut common_v, &["-vf", &vf]);
     }
+    let (amap, acodec) = audio_args(info, plan, &s);
+    finish_commands(
+        info, plan, &s, video_kbps, gpu_decode, &inp, &common_v, &common_v, &amap, &acodec,
+        out_path,
+    )
+}
+
+/// Puts the command line(s) together from the input arguments, the video maps and filters
+/// (`video_1` for the first pass of a 2-pass encode, `video` otherwise) and the audio
+/// arguments. `s` has turbo already applied.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_commands(
+    info: &MediaInfo,
+    plan: &Plan,
+    s: &Settings,
+    video_kbps: Option<f64>,
+    gpu_decode: bool,
+    inp: &[String],
+    video_1: &[String],
+    video: &[String],
+    amap: &[String],
+    acodec: &[String],
+    out_path: &str,
+) -> Vec<Vec<String>> {
+    let enc = s.encoder_spec();
+    let vk = video_kbps.or(plan.video_kbps);
+    let mut base: Vec<String> = vec![tools::ffmpeg_path().to_string_lossy().into_owned()];
+    push(
+        &mut base,
+        &[
+            "-hide_banner",
+            "-nostdin",
+            "-y",
+            "-loglevel",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+        ],
+    );
     let mut color: Vec<String> = Vec::new();
     if info.hdr && s.tonemap_hdr && !gpu_decode {
         push(
@@ -539,7 +568,6 @@ pub fn build_commands(
             ],
         );
     }
-    let (amap, acodec) = audio_args(info, plan, &s);
     let meta: &[&str] = if s.strip_metadata {
         &["-map_metadata", "-1", "-map_chapters", "-1"]
     } else {
@@ -563,20 +591,20 @@ pub fn build_commands(
         let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let p1 = concat(&[
             &base,
-            &inp,
-            &common_v,
+            inp,
+            video_1,
             &color,
-            &video_codec_args(info, &s, enc, vk, Some(1), plan.duration),
+            &video_codec_args(info, s, enc, vk, Some(1), plan.duration),
             &strs(&["-an", "-sn", "-dn", "-f", "null", null_dev]),
         ]);
         let p2 = concat(&[
             &base,
-            &inp,
-            &common_v,
-            &amap,
+            inp,
+            video,
+            amap,
             &color,
-            &video_codec_args(info, &s, enc, vk, Some(2), plan.duration),
-            &acodec,
+            &video_codec_args(info, s, enc, vk, Some(2), plan.duration),
+            acodec,
             &strs(meta),
             &strs(mux),
             &strs(tail),
@@ -586,12 +614,12 @@ pub fn build_commands(
     }
     vec![concat(&[
         &base,
-        &inp,
-        &common_v,
-        &amap,
+        inp,
+        video,
+        amap,
         &color,
-        &video_codec_args(info, &s, enc, vk, None, plan.duration),
-        &acodec,
+        &video_codec_args(info, s, enc, vk, None, plan.duration),
+        acodec,
         &strs(meta),
         &strs(mux),
         &strs(tail),

@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::edit::{Edit, edited_duration, segments};
 use crate::fmt::{fmt_fps, fmt_kbps};
 use crate::probe::MediaInfo;
 use crate::pyfmt::{fmt_fixed, fmt_g, py_float, py_isspace, py_max, py_min, py_round};
@@ -100,6 +101,8 @@ pub enum Action {
     Copy,
     /// Already under the target: leave it alone.
     Skip,
+    /// "Cut only" from the cut editor: copy the kept parts without re-encoding.
+    Cut,
 }
 
 impl Action {
@@ -108,6 +111,7 @@ impl Action {
             Action::Encode => "encode",
             Action::Copy => "copy",
             Action::Skip => "skip",
+            Action::Cut => "cut",
         }
     }
 }
@@ -160,6 +164,7 @@ impl Plan {
         match self.action {
             Action::Skip => "skip - already small enough".into(),
             Action::Copy => "copy - already small enough".into(),
+            Action::Cut => "cut only · no re-encode".into(),
             Action::Encode => {
                 let mut s = format!("{}p{}", self.short_side(), fmt_fps(self.fps));
                 if let Some(vk) = self.video_kbps {
@@ -321,6 +326,69 @@ pub fn make_plan(info: &MediaInfo, s: &Settings, complexity: Option<f64>, trim: 
     let (start, end) = trim_bounds(info, trim);
     let dur = py_max(0.1, end - start);
     let trimmed = start > 0.01 || end < info.duration - 0.01;
+    plan_for(info, s, complexity, dur, trimmed, false)
+}
+
+/// Like [`make_plan`] for a job with an [`Edit`]: the output is as long as the parts that
+/// are kept, and an edited file is always processed, never copied or skipped for being
+/// small enough. "Cut only" gives an [`Action::Cut`] plan that doesn't depend on the
+/// target. When everything is cut away the plan has a duration of 0 and [`crate::encode_edit`]
+/// refuses it.
+pub fn make_edit_plan(
+    info: &MediaInfo,
+    s: &Settings,
+    complexity: Option<f64>,
+    trim: Trim,
+    edit: &Edit,
+) -> Plan {
+    if edit.is_empty() {
+        return make_plan(info, s, complexity, trim);
+    }
+    let segs = segments(info, trim, edit);
+    // An empty sum of floats is -0.
+    let dur = edited_duration(&segs) + 0.0;
+    if segs.is_empty() || edit.is_lossless() {
+        let audio: u64 = info.audio.iter().filter_map(|a| a.bitrate).sum();
+        let total = info.size as f64 * 8.0 / 1000.0 / py_max(0.1, info.duration);
+        let streams = u32::try_from(info.audio.len()).unwrap_or(u32::MAX);
+        let audio_kbps = audio / 1000 / u64::from(streams.max(1));
+        let mut plan = Plan {
+            action: if edit.is_lossless() {
+                Action::Cut
+            } else {
+                Action::Encode
+            },
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+            // The source's rates, for the size estimate.
+            video_kbps: Some(py_max(0.0, total - audio as f64 / 1000.0)),
+            audio_kbps: i64::try_from(audio_kbps).unwrap_or(0),
+            audio_streams: streams,
+            duration: dur,
+            complexity,
+            ..Default::default()
+        };
+        if segs.is_empty() {
+            plan.notes.push("everything is cut away".into());
+        }
+        return plan;
+    }
+    let s = crate::editcmd::effective_settings(s, segs.len());
+    let trimmed = dur < info.duration - 0.01;
+    plan_for(info, &s, complexity, py_max(0.1, dur), trimmed, true)
+}
+
+/// The planning itself: `dur` seconds of output, `trimmed` when that isn't the whole
+/// source, `always_encode` to never copy or skip.
+fn plan_for(
+    info: &MediaInfo,
+    s: &Settings,
+    complexity: Option<f64>,
+    dur: f64,
+    trimmed: bool,
+    always_encode: bool,
+) -> Plan {
     let enc = s.encoder_spec();
     let mut plan = Plan {
         action: Action::Encode,
@@ -361,7 +429,10 @@ pub fn make_plan(info: &MediaInfo, s: &Settings, complexity: Option<f64>, trim: 
     plan.target_bytes = tbytes;
     let mut budget: Option<f64> = None; // total kbps
     if let Some(tb) = tbytes.filter(|t| *t != 0) {
-        if !trimmed && i128::from(info.size) <= i128::from(tb) && s.if_smaller != IfSmaller::Encode
+        if !always_encode
+            && !trimmed
+            && i128::from(info.size) <= i128::from(tb)
+            && s.if_smaller != IfSmaller::Encode
         {
             plan.action = if s.if_smaller == IfSmaller::Skip {
                 Action::Skip
@@ -547,6 +618,42 @@ mod tests {
                 bitrate: Some(160_000),
             }],
         }
+    }
+
+    #[test]
+    fn edited_plans() {
+        let i = info(1920, 1080, "60/1");
+        let cut = |a, b| Edit {
+            cuts: vec![crate::edit::Span::new(a, b)],
+            ..Default::default()
+        };
+        // Small enough to be copied, but not once something is cut out.
+        let s = Settings {
+            target_size: 500.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            make_plan(&i, &s, None, Trim::NONE),
+            make_edit_plan(&i, &s, None, Trim::NONE, &Edit::default())
+        );
+        assert_eq!(make_plan(&i, &s, None, Trim::NONE).action, Action::Copy);
+        let p = make_edit_plan(&i, &s, None, Trim::NONE, &cut(10.0, 25.0));
+        assert_eq!((p.action, p.duration), (Action::Encode, 45.0));
+
+        let mut only = cut(10.0, 25.0);
+        only.lossless = true;
+        let p = make_edit_plan(&i, &s, None, Trim::NONE, &only);
+        assert_eq!((p.action, p.duration), (Action::Cut, 45.0));
+        assert_eq!(p.summary(), "cut only · no re-encode");
+        assert_eq!(p.target_bytes, None);
+        let est = p.est_bytes().unwrap() as f64;
+        assert!((est / 75e6 - 1.0).abs() < 0.01, "{est}");
+        let out = crate::output_path_for(&i, &p, &s, None);
+        assert!(out.ends_with("clip_cut.mp4"), "{out}");
+
+        let p = make_edit_plan(&i, &s, None, Trim::NONE, &cut(0.0, 99.0));
+        assert_eq!(p.duration, 0.0);
+        assert_eq!(p.notes, ["everything is cut away"]);
     }
 
     #[test]

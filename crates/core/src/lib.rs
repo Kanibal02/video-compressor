@@ -20,7 +20,9 @@
 mod calibration;
 mod command;
 mod config;
+mod cutonly;
 mod edit;
+mod editcmd;
 mod encode;
 mod encoders;
 mod error;
@@ -47,7 +49,7 @@ pub use edit::{
     BlurShape, Edit, MAX_ZOOM, MIN_SEGMENT, Overlay, OverlayKind, PosKey, Span, ZoomKey,
     blur_radius, edited_duration, segments, view_at,
 };
-pub use encode::{CancelToken, EncodeResult, ProgressFn, encode, run_ffmpeg};
+pub use encode::{CancelToken, EncodeResult, ProgressFn, encode, encode_edit, run_ffmpeg};
 pub use encoders::{
     Codec, ENCODERS, EncoderSpec, Family, available_encoders, cached_available_encoders,
     cuda_available, encoder_by_name, encoder_or_default, nvenc_load, refresh_available_encoders,
@@ -57,9 +59,9 @@ pub use fmt::{complexity_label, fmt_dur, fmt_fps, fmt_kbps, fmt_size, parse_time
 pub use output::{output_path_for, unique_path};
 pub use plan::{
     Action, DEFAULT_BPP, FPS_EXP, PROBE_QP, Plan, QP_PER_OCTAVE, RES_EXP, STANDARD_HEIGHTS, Trim,
-    make_plan, parse_ladder, quality_label, trim_bounds,
+    make_edit_plan, make_plan, parse_ladder, quality_label, trim_bounds,
 };
-pub use probe::{AudioStream, MediaInfo, analyze_complexity, probe};
+pub use probe::{AudioStream, MediaInfo, analyze_complexity, analyze_segments, probe};
 pub use settings::{
     AudioCodec, AudioMode, Container, Decoder, FpsMode, IfSmaller, Multipass, RateControl, ResMode,
     Scaler, Settings, SizeUnit, TargetMode,
