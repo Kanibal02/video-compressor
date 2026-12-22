@@ -1,0 +1,668 @@
+//! The picture: the preview frame with the effects as the export will show them (blur, zoom,
+//! text, in that order), and moving and resizing them with the mouse.
+
+use super::blur::blur;
+use super::model::{Doc, pan, resize_box, set_key, zoom_key_at};
+use super::{Item, Keyed, Selection};
+use crate::theme;
+use egui::{
+    Align, Align2, Color32, ColorImage, CursorIcon, FontFamily, FontId, Mesh, Pos2, Rect, Sense,
+    Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, epaint::Vertex, pos2, vec2,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use vidcomp_core::{
+    BlurShape, MAX_ZOOM, MediaInfo, Overlay, OverlayKind, PosKey, blur_radius, view_at,
+};
+use vidcomp_player::Frame;
+
+/// Half the side of a corner handle, and how far around it still counts.
+const HANDLE: f32 = 4.5;
+const HANDLE_REACH: f32 = 9.0;
+/// Margin of a text's background box, as a fraction of the font size.
+const TEXT_PAD: f32 = 0.25;
+
+/// What the picture needs to know from the editor.
+pub struct Scene<'a> {
+    pub doc: &'a mut Doc,
+    pub selection: &'a mut Selection,
+    pub keyed: &'a Keyed,
+    pub info: &'a MediaInfo,
+    pub fps: f64,
+    /// The playhead, and the frame to show with its own time.
+    pub t: f64,
+    pub playing: bool,
+    pub frame: Option<Arc<Frame>>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Drag {
+    /// Moving an overlay, held this far from its centre (fractions of the frame).
+    Move { id: u32, grab: (f64, f64) },
+    /// Resizing a blur by this corner.
+    Resize { id: u32, corner: (f64, f64) },
+    /// Moving the zoomed view.
+    Pan { last: Pos2 },
+    /// Pressed on nothing.
+    Nothing,
+}
+
+struct CachedBlur {
+    frame: Arc<Frame>,
+    area: Rect,
+    sigma: f32,
+    covers: Rect,
+    texture: TextureHandle,
+}
+
+#[derive(Default)]
+pub struct Canvas {
+    shown: Option<(Arc<Frame>, TextureHandle)>,
+    blurs: HashMap<u32, CachedBlur>,
+    drag: Option<(Drag, Pos2)>,
+}
+
+/// Where the frame is on screen: fractions of the frame to points and back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mapping {
+    /// The visible picture on screen.
+    pub rect: Rect,
+    /// `(x, y, size)` as [`view_at`] gives it.
+    pub view: (f64, f64, f64),
+}
+
+impl Mapping {
+    pub fn to_screen(self, x: f64, y: f64) -> Pos2 {
+        let (vx, vy, s) = self.view;
+        pos2(
+            self.rect.left() + ((x - vx) / s) as f32 * self.rect.width(),
+            self.rect.top() + ((y - vy) / s) as f32 * self.rect.height(),
+        )
+    }
+
+    pub fn to_frame(self, p: Pos2) -> (f64, f64) {
+        let (vx, vy, s) = self.view;
+        let f = |v: f32, len: f32| f64::from(v / len.max(1.0));
+        (
+            vx + f(p.x - self.rect.left(), self.rect.width()) * s,
+            vy + f(p.y - self.rect.top(), self.rect.height()) * s,
+        )
+    }
+
+    fn unzoomed(self) -> Self {
+        Self {
+            view: (0.0, 0.0, 1.0),
+            ..self
+        }
+    }
+
+    fn box_rect(self, o: &Overlay, t: f64) -> Rect {
+        let (x, y) = o.center_at(t);
+        Rect::from_two_pos(
+            self.to_screen(x - o.w / 2.0, y - o.h / 2.0),
+            self.to_screen(x + o.w / 2.0, y + o.h / 2.0),
+        )
+    }
+}
+
+/// The largest rect with the video's shape in the middle of `room`.
+pub fn fit(room: Rect, width: u32, height: u32) -> Rect {
+    let (w, h) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (room.width() / w).min(room.height() / h).max(0.0);
+    Rect::from_center_size(room.center(), vec2(w, h) * scale)
+}
+
+fn color_image(f: &Frame) -> ColorImage {
+    ColorImage::new(
+        [f.width as usize, f.height as usize],
+        f.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| Color32::from_rgb(p[0], p[1], p[2]))
+            .collect(),
+    )
+}
+
+/// The picture inside `rect` as a rectangle or an ellipse; `uv` maps a screen position.
+fn textured(texture: &TextureHandle, rect: Rect, round: bool, uv: impl Fn(Pos2) -> Pos2) -> Shape {
+    let mut mesh = Mesh::with_texture(texture.id());
+    let mut add = |p: Pos2| {
+        mesh.vertices.push(Vertex {
+            pos: p,
+            uv: uv(p),
+            color: Color32::WHITE,
+        });
+    };
+    if round {
+        const N: u32 = 72;
+        add(rect.center());
+        for i in 0..N {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            add(rect.center() + vec2(a.cos(), a.sin()) * rect.size() / 2.0);
+        }
+        for i in 0..N {
+            mesh.indices.extend([0, 1 + i, 1 + (i + 1) % N]);
+        }
+    } else {
+        for p in [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ] {
+            add(p);
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    }
+    Shape::mesh(mesh)
+}
+
+impl Canvas {
+    fn upload(&mut self, ctx: &egui::Context, frame: &Arc<Frame>) -> egui::TextureId {
+        if let Some((f, tex)) = &mut self.shown {
+            if !Arc::ptr_eq(f, frame) {
+                tex.set(color_image(frame), TextureOptions::LINEAR);
+                *f = Arc::clone(frame);
+            }
+            return tex.id();
+        }
+        let tex = ctx.load_texture("preview", color_image(frame), TextureOptions::LINEAR);
+        let id = tex.id();
+        self.shown = Some((Arc::clone(frame), tex));
+        id
+    }
+
+    fn blur_texture(
+        &mut self,
+        ctx: &egui::Context,
+        o: &Overlay,
+        strength: f64,
+        frame: &Arc<Frame>,
+        t: f64,
+    ) -> Option<&CachedBlur> {
+        let (x, y) = o.center_at(t);
+        let area = Rect::from_center_size(pos2(x as f32, y as f32), vec2(o.w as f32, o.h as f32));
+        let sigma = blur_radius(strength, f64::from(frame.height)) as f32;
+        let fresh = self
+            .blurs
+            .get(&o.id)
+            .is_some_and(|c| Arc::ptr_eq(&c.frame, frame) && c.area == area && c.sigma == sigma);
+        if !fresh {
+            let b = blur(frame, area, sigma)?;
+            let texture = match self.blurs.remove(&o.id) {
+                Some(mut c) => {
+                    c.texture.set(b.image, TextureOptions::LINEAR);
+                    c.texture
+                }
+                None => ctx.load_texture("blur", b.image, TextureOptions::LINEAR),
+            };
+            self.blurs.insert(
+                o.id,
+                CachedBlur {
+                    frame: Arc::clone(frame),
+                    area,
+                    sigma,
+                    covers: b.covers,
+                    texture,
+                },
+            );
+        }
+        self.blurs.get(&o.id)
+    }
+
+    /// Draws the picture in `room` and handles the mouse on it. Returns true when a drag
+    /// began that changes something (playback has to pause).
+    pub fn show(&mut self, ui: &mut egui::Ui, room: Rect, s: &mut Scene<'_>) -> bool {
+        let rect = fit(room, s.info.width, s.info.height);
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        // During playback the shown frame's own time, so effects stick to the picture.
+        let t = match &s.frame {
+            Some(f) if s.playing => f.time,
+            _ => s.t,
+        };
+        painter.rect_filled(rect, 0.0, Color32::BLACK);
+        crate::probe!(&ctx, rect, "ed_video");
+
+        let r = ui.interact(rect, ui.scope_id().with("picture"), Sense::click_and_drag());
+        let began = self.mouse(ui, &r, rect, t, s);
+
+        let map = Mapping {
+            rect,
+            view: view_at(&s.doc.edit.zoom, t),
+        };
+        if let Some(frame) = &s.frame {
+            let id = self.upload(&ctx, frame);
+            let (vx, vy, size) = map.view;
+            let uv = Rect::from_min_size(pos2(vx as f32, vy as f32), Vec2::splat(size as f32));
+            painter.image(id, rect, uv, Color32::WHITE);
+        }
+        let ids: Vec<u32> = s.doc.edit.overlays.iter().map(|o| o.id).collect();
+        self.blurs.retain(|id, _| ids.contains(id));
+        for o in s.doc.edit.overlays.iter().filter(|o| o.span.contains(t)) {
+            let OverlayKind::Blur { shape, strength } = o.kind else {
+                continue;
+            };
+            let on_screen = map.box_rect(o, t);
+            if let Some(frame) = &s.frame
+                && let Some(b) = self.blur_texture(&ctx, o, strength, frame, t)
+            {
+                let covers = b.covers;
+                painter.add(textured(
+                    &b.texture,
+                    on_screen,
+                    shape == BlurShape::Ellipse,
+                    |p| {
+                        let (x, y) = map.to_frame(p);
+                        pos2(
+                            (x as f32 - covers.left()) / covers.width(),
+                            (y as f32 - covers.top()) / covers.height(),
+                        )
+                    },
+                ));
+            }
+        }
+        for o in s.doc.edit.overlays.iter().filter(|o| o.span.contains(t)) {
+            draw_text(&painter, o, t, rect);
+        }
+
+        if s.frame.is_none() {
+            let text = match &s.error {
+                Some(e) => format!("The preview can't be shown:\n{e}"),
+                None => "Loading the preview...".to_owned(),
+            };
+            let color = if s.error.is_some() {
+                theme::WARN
+            } else {
+                theme::MUTED
+            };
+            let galley = painter.layout(
+                text,
+                FontId::proportional(theme::BODY),
+                color,
+                rect.width() - 40.0,
+            );
+            painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+        }
+        if !s.playing {
+            self.draw_selection(ui, map, t, s);
+        }
+        began
+    }
+
+    fn draw_selection(&self, ui: &egui::Ui, map: Mapping, t: f64, s: &Scene<'_>) {
+        // Handles may reach over the picture's edge.
+        let painter = ui.painter().with_clip_rect(map.rect.expand(HANDLE + 2.0));
+        match s.selection.item() {
+            Some(Item::Overlay(id)) => {
+                let Some(o) = s.doc.overlay(id) else { return };
+                let (rect, blur) = overlay_rect(&painter, o, t, map);
+                if !o.span.contains(t) {
+                    // Not visible now: only a hint of where it would be.
+                    dashed_rect(&painter, rect, theme::MUTED);
+                    return;
+                }
+                painter.rect_stroke(
+                    rect.expand(1.0),
+                    0.0,
+                    Stroke::new(1.5, theme::ACCENT_HOVER),
+                    StrokeKind::Outside,
+                );
+                if blur {
+                    crate::probe!(ui.ctx(), rect, "ed_blur");
+                    for (corner, _) in corners(rect) {
+                        painter.rect(
+                            Rect::from_center_size(corner, Vec2::splat(HANDLE * 2.0)),
+                            2.0,
+                            Color32::WHITE,
+                            Stroke::new(1.5, theme::ACCENT),
+                            StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+            Some(Item::Zoom) => {
+                painter.rect_stroke(
+                    map.rect,
+                    0.0,
+                    Stroke::new(2.0, theme::ACCENT),
+                    StrokeKind::Inside,
+                );
+                let label = format!("Zoom {:.1}x · drag to move the view", 1.0 / map.view.2);
+                pill(
+                    &painter,
+                    map.rect.left_top() + vec2(10.0, 10.0),
+                    Align2::LEFT_TOP,
+                    &label,
+                );
+            }
+            None => {}
+        }
+    }
+
+    fn mouse(
+        &mut self,
+        ui: &egui::Ui,
+        r: &egui::Response,
+        rect: Rect,
+        t: f64,
+        s: &mut Scene<'_>,
+    ) -> bool {
+        let map = Mapping {
+            rect,
+            view: view_at(&s.doc.edit.zoom, t),
+        };
+        let (down, latest) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        let mut began = false;
+        if self.drag.is_none() {
+            let hover = r.hover_pos().filter(|_| r.contains_pointer());
+            if let Some(p) = hover {
+                let (what, _) = self.hit(ui, p, map, t, s);
+                ui.ctx().set_cursor_icon(match what {
+                    Drag::Move { .. } => CursorIcon::Move,
+                    Drag::Resize { corner, .. } if corner.0 * corner.1 > 0.0 => {
+                        CursorIcon::ResizeNwSe
+                    }
+                    Drag::Resize { .. } => CursorIcon::ResizeNeSw,
+                    Drag::Pan { .. } => CursorIcon::Grab,
+                    Drag::Nothing => CursorIcon::Default,
+                });
+                if s.selection.item() == Some(Item::Zoom) {
+                    let dy = ui.input(|i| i.smooth_scroll_delta().y);
+                    if dy != 0.0 {
+                        let mut k = zoom_key_at(&s.doc.edit.zoom, t);
+                        k.zoom = (k.zoom * f64::from(dy * 0.002).exp()).clamp(1.0, MAX_ZOOM);
+                        self.set_zoom(pan(k, 0.0, 0.0), s);
+                    }
+                }
+            }
+            if r.is_pointer_button_down_on() && down {
+                let p = r.interact_pointer_pos().or(latest).unwrap_or(rect.center());
+                let (what, select) = self.hit(ui, p, map, t, s);
+                if let Some(id) = select {
+                    s.selection.select(Some(Item::Overlay(id)));
+                }
+                began = !matches!(what, Drag::Nothing);
+                self.drag = Some((what, p));
+            }
+            return began;
+        }
+        let Some((drag, origin)) = self.drag else {
+            return false;
+        };
+        let p = latest.unwrap_or(origin);
+        let moved = p.distance(origin) > 3.0;
+        match drag {
+            Drag::Move { id, grab } if moved => {
+                let text = s
+                    .doc
+                    .overlay(id)
+                    .is_some_and(|o| matches!(o.kind, OverlayKind::Text { .. }));
+                let m = if text { map.unzoomed() } else { map };
+                let (x, y) = m.to_frame(p);
+                let key = PosKey {
+                    t,
+                    x: (x - grab.0).clamp(0.0, 1.0),
+                    y: (y - grab.1).clamp(0.0, 1.0),
+                };
+                place(s, id, key);
+            }
+            Drag::Resize { id, corner } if moved => {
+                let to = map.to_frame(p);
+                let keyed = s.keyed.on(s.doc, Item::Overlay(id));
+                if let Some(o) = s.doc.overlay_mut(id) {
+                    let (x, y) = o.center_at(t);
+                    // A moving blur keeps its path: it grows around its centre.
+                    let (x, y, w, h) = resize_box((x, y, o.w, o.h), corner, to, keyed);
+                    (o.w, o.h) = (w, h);
+                    if !keyed {
+                        place(s, id, PosKey { t, x, y });
+                    }
+                }
+            }
+            Drag::Pan { last } => {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                let (a, b) = (map.to_frame(last), map.to_frame(p));
+                if a != b {
+                    let k = zoom_key_at(&s.doc.edit.zoom, t);
+                    self.set_zoom(pan(k, a.0 - b.0, a.1 - b.1), s);
+                }
+                self.drag = Some((Drag::Pan { last: p }, origin));
+            }
+            _ => {}
+        }
+        if !down {
+            self.drag = None;
+            if !moved && !matches!(drag, Drag::Move { .. } | Drag::Resize { .. }) {
+                // A click: select what is there; nothing there deselects (not the zoom,
+                // whose whole point is dragging the picture).
+                match self.overlay_at(ui, p, map, t, s) {
+                    Some(id) => s.selection.select(Some(Item::Overlay(id))),
+                    None if matches!(drag, Drag::Nothing) => s.selection.select(None),
+                    None => {}
+                }
+            }
+        }
+        false
+    }
+
+    fn set_zoom(&self, key: vidcomp_core::ZoomKey, s: &mut Scene<'_>) {
+        let keyed = s.keyed.on(s.doc, Item::Zoom);
+        set_key(&mut s.doc.edit.zoom, key, keyed, s.fps);
+    }
+
+    /// The topmost overlay at `p`: text is drawn over blurs, later ones over earlier ones.
+    fn overlay_at(
+        &self,
+        ui: &egui::Ui,
+        p: Pos2,
+        map: Mapping,
+        t: f64,
+        s: &Scene<'_>,
+    ) -> Option<u32> {
+        let hit = |want_blur: bool| {
+            s.doc
+                .edit
+                .overlays
+                .iter()
+                .rev()
+                .filter(|o| o.span.contains(t))
+                .find(|o| {
+                    let (rect, blur) = overlay_rect(ui.painter(), o, t, map);
+                    blur == want_blur && rect.expand(3.0).contains(p)
+                })
+                .map(|o| o.id)
+        };
+        hit(false).or_else(|| hit(true))
+    }
+
+    /// What pressing at `p` would do, and the overlay it selects.
+    fn hit(
+        &self,
+        ui: &egui::Ui,
+        p: Pos2,
+        map: Mapping,
+        t: f64,
+        s: &Scene<'_>,
+    ) -> (Drag, Option<u32>) {
+        match s.selection.item() {
+            Some(Item::Zoom) => return (Drag::Pan { last: p }, None),
+            Some(Item::Overlay(id)) => {
+                if let Some(o) = s.doc.overlay(id).filter(|o| o.span.contains(t)) {
+                    let (rect, blur) = overlay_rect(ui.painter(), o, t, map);
+                    if blur
+                        && let Some((_, corner)) = corners(rect)
+                            .into_iter()
+                            .find(|(c, _)| (*c - p).abs().max_elem() <= HANDLE_REACH)
+                    {
+                        return (Drag::Resize { id, corner }, Some(id));
+                    }
+                }
+            }
+            None => {}
+        }
+        let Some(id) = self.overlay_at(ui, p, map, t, s) else {
+            return (Drag::Nothing, None);
+        };
+        let Some(o) = s.doc.overlay(id) else {
+            return (Drag::Nothing, None);
+        };
+        let m = match o.kind {
+            OverlayKind::Text { .. } => map.unzoomed(),
+            OverlayKind::Blur { .. } => map,
+        };
+        let ((px, py), (cx, cy)) = (m.to_frame(p), o.center_at(t));
+        let grab = (px - cx, py - cy);
+        (Drag::Move { id, grab }, Some(id))
+    }
+}
+
+/// Puts an overlay at a position: at this time with keyframes, else for its whole time.
+fn place(s: &mut Scene<'_>, id: u32, key: PosKey) {
+    let keyed = s.keyed.on(s.doc, Item::Overlay(id));
+    let fps = s.fps;
+    if let Some(o) = s.doc.overlay_mut(id) {
+        set_key(&mut o.keys, key, keyed, fps);
+    }
+}
+
+fn corners(r: Rect) -> [(Pos2, (f64, f64)); 4] {
+    [
+        (r.left_top(), (-1.0, -1.0)),
+        (r.right_top(), (1.0, -1.0)),
+        (r.left_bottom(), (-1.0, 1.0)),
+        (r.right_bottom(), (1.0, 1.0)),
+    ]
+}
+
+/// Where an overlay is on screen, and whether it is a blur.
+fn overlay_rect(painter: &egui::Painter, o: &Overlay, t: f64, map: Mapping) -> (Rect, bool) {
+    match &o.kind {
+        OverlayKind::Blur { .. } => (map.box_rect(o, t), true),
+        OverlayKind::Text { .. } => {
+            let (_, rect, _) = text_layout(painter, o, t, map.rect);
+            (rect.expand(2.0), false)
+        }
+    }
+}
+
+/// The laid out text, where it is, and its font size in points. ffmpeg's drawtext takes the
+/// same size in pixels: both scale the font's em square to it.
+fn text_layout(
+    painter: &egui::Painter,
+    o: &Overlay,
+    t: f64,
+    picture: Rect,
+) -> (Arc<egui::Galley>, Rect, f32) {
+    let OverlayKind::Text {
+        text,
+        size,
+        color,
+        bold,
+        ..
+    } = &o.kind
+    else {
+        return (
+            painter.layout_no_wrap(String::new(), FontId::proportional(1.0), Color32::WHITE),
+            Rect::NOTHING,
+            1.0,
+        );
+    };
+    let points = (*size as f32 * picture.height()).max(1.0);
+    let family = if *bold {
+        FontFamily::Name(theme::BOLD.into())
+    } else {
+        FontFamily::Proportional
+    };
+    let shown = if text.trim().is_empty() { " " } else { text };
+    let mut job = egui::text::LayoutJob::simple(
+        shown.to_owned(),
+        FontId::new(points, family),
+        Color32::from_rgb(color[0], color[1], color[2]),
+        f32::INFINITY,
+    );
+    job.halign = Align::Center;
+    let galley = painter.layout_job(job);
+    let (x, y) = o.center_at(t);
+    let centre = picture.min + vec2(x as f32, y as f32) * picture.size();
+    let rect = Rect::from_center_size(centre, galley.size());
+    (galley, rect, points)
+}
+
+fn draw_text(painter: &egui::Painter, o: &Overlay, t: f64, picture: Rect) {
+    let OverlayKind::Text {
+        text, background, ..
+    } = &o.kind
+    else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let (galley, rect, points) = text_layout(painter, o, t, picture);
+    if *background {
+        painter.rect_filled(
+            rect.expand(points * TEXT_PAD),
+            0.0,
+            Color32::from_black_alpha(128),
+        );
+    }
+    // Centred rows are laid out around x = 0.
+    painter.galley(rect.center_top(), galley, Color32::WHITE);
+}
+
+fn dashed_rect(painter: &egui::Painter, r: Rect, color: Color32) {
+    let path = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    painter.extend(Shape::dashed_line(&path, Stroke::new(1.0, color), 5.0, 4.0));
+}
+
+/// A short message on the picture.
+pub fn pill(painter: &egui::Painter, at: Pos2, anchor: Align2, text: &str) -> Rect {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(theme::BODY),
+        theme::TEXT_BRIGHT,
+    );
+    let rect = anchor.anchor_size(at, galley.size() + vec2(20.0, 10.0));
+    painter.rect(
+        rect,
+        6.0,
+        theme::PANEL.gamma_multiply(0.92),
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(10.0, 5.0), galley, theme::TEXT_BRIGHT);
+    rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_fits_and_maps_back() {
+        let room = Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 300.0));
+        let r = fit(room, 1920, 1080);
+        assert!((r.height() - 300.0).abs() < 0.01 && (r.width() - 533.33).abs() < 0.01);
+        assert_eq!(r.center(), room.center());
+        let tall = fit(room, 1080, 1920);
+        assert!((tall.height() - 300.0).abs() < 0.01);
+        let m = Mapping {
+            rect: r,
+            view: (0.25, 0.5, 0.5),
+        };
+        // The view's corners are the picture's corners.
+        assert!(m.to_screen(0.25, 0.5).distance(r.left_top()) < 0.01);
+        assert!(m.to_screen(0.75, 1.0).distance(r.right_bottom()) < 0.01);
+        let (x, y) = m.to_frame(m.to_screen(0.4, 0.9));
+        assert!((x - 0.4).abs() < 1e-4 && (y - 0.9).abs() < 1e-4);
+    }
+}

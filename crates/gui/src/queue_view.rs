@@ -9,7 +9,9 @@ use egui_extras::{Column, TableBuilder};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use vidcomp_core::{Trim, complexity_label, fmt_dur, fmt_kbps, fmt_size};
+use vidcomp_core::{
+    Trim, complexity_label, edited_duration, fmt_dur, fmt_kbps, fmt_size, segments,
+};
 use vidcomp_queue::{JobId, JobStatus, JobView, trim_from_text};
 
 const HEADERS: [&str; 6] = [
@@ -20,12 +22,11 @@ const HEADERS: [&str; 6] = [
     "Progress",
     "Result",
 ];
-const COL_TRIM: usize = 3;
 const ROW_HEIGHT: f32 = 32.0;
 /// The File column takes what is left, but never less than this.
 const FILE_MIN: f32 = 120.0;
 /// Preferred and minimum widths of the other columns (Source .. Result).
-const COL_PREF: [f32; 5] = [172.0, 210.0, 66.0, 140.0, 105.0];
+const COL_PREF: [f32; 5] = [172.0, 210.0, 84.0, 140.0, 105.0];
 const COL_MIN: [f32; 5] = [60.0, 80.0, 40.0, 90.0, 60.0];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +41,8 @@ pub enum QueueAction {
     CopyOutputs(Vec<PathBuf>),
     Reveal(PathBuf),
     Open(PathBuf),
+    /// Open the cut editor.
+    Edit(JobId),
 }
 
 /// An open trim dialog.
@@ -336,7 +339,7 @@ impl QueueView {
         let mods = ui.input(|i| i.modifiers);
         let mut click: Option<(usize, Modifiers)> = None;
         let mut menu: Option<MenuChoice> = None;
-        let mut double: Option<(usize, usize)> = None;
+        let mut double: Option<usize> = None;
         let selected = &self.selected;
         let key_menu = self.key_menu;
         let mut key_menu_opened = false;
@@ -389,40 +392,38 @@ impl QueueView {
                 } else {
                     theme::MUTED
                 };
-                let mut cells = [false; 6];
-                let mut cell = |c: usize, r: egui::Response| cells[c] = r.double_clicked();
+                let mut in_cell = false;
+                let mut cell = |r: egui::Response| in_cell |= r.double_clicked();
                 let (_, r) = row.col(|ui| file_cell(ui, j));
-                cell(0, r);
+                cell(r);
                 let (_, r) = row.col(|ui| source_cell(ui, j, muted));
-                cell(1, r);
+                cell(r);
                 let (rect, r) = row.col(|ui| plan_cell(ui, j));
                 if i < 40 {
                     crate::probe!(&ctx, rect, "plan{i}");
                 }
-                cell(2, r);
+                cell(r);
                 let (rect, r) = row.col(|ui| trim_cell(ui, j, muted));
                 if i < 40 {
                     crate::probe!(&ctx, rect, "trim{i}");
                 }
-                cell(3, r);
+                cell(r);
                 let (rect, r) = row.col(|ui| progress_column(ui, j));
                 if j.stage.contains("retry") {
                     crate::probe!(&ctx, rect, "prog_long");
                 }
-                cell(4, r);
+                cell(r);
                 let (rect, r) = row.col(|ui| result_cell(ui, j));
                 if j.result.as_ref().is_some_and(|r| r.over_target) {
                     crate::probe!(&ctx, rect, "result_over");
                 }
-                cell(5, r);
+                cell(r);
                 let r = row.response();
                 if i < 40 {
                     crate::probe!(&ctx, r.rect, "row{i}");
                 }
-                if let Some(c) = cells.iter().position(|d| *d) {
-                    double = Some((i, c));
-                } else if r.double_clicked() {
-                    double = Some((i, 0));
+                if in_cell || r.double_clicked() {
+                    double = Some(i);
                 } else if r.clicked() {
                     click = Some((i, mods));
                 }
@@ -466,12 +467,12 @@ impl QueueView {
         if let Some((i, m)) = click {
             self.click(rows, i, m);
         }
-        if let Some((i, col)) = double {
+        if let Some(i) = double {
             let j = &rows[i];
             if let Some(out_path) = done_output(j) {
                 out.push(QueueAction::Reveal(out_path));
-            } else if col == COL_TRIM && j.can_trim() {
-                self.open_trim(j);
+            } else if j.can_trim() {
+                out.push(QueueAction::Edit(j.id));
             }
         }
         match menu {
@@ -633,6 +634,9 @@ fn context_menu(ui: &mut egui::Ui, jobs: &[&JobView]) -> Option<MenuChoice> {
     let idle: Vec<&&JobView> = jobs.iter().filter(|j| !j.status.is_busy()).collect();
     if let Some(j) = one.filter(|j| j.info.is_some() && !j.status.is_busy()) {
         ui.separator();
+        if item(ui, "Cut / edit...") {
+            choice = Some(QueueAction::Edit(j.id));
+        }
         if item(ui, "Set trim...") {
             return Some(MenuChoice::Trim(j.id));
         }
@@ -669,7 +673,7 @@ fn cell_label(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
 /// `text` shortened to `max` points by cutting out its middle (`…`). Sums glyph advances in
 /// one pass instead of laying out candidates: table cells call this every frame while a
 /// list scrolls. Kerning is ignored, hence a small safety margin (the label also truncates).
-fn elide_middle<'a>(ui: &egui::Ui, text: &'a str, font: &FontId, max: f32) -> Cow<'a, str> {
+pub fn elide_middle<'a>(ui: &egui::Ui, text: &'a str, font: &FontId, max: f32) -> Cow<'a, str> {
     ui.ctx().fonts_mut(|f| {
         let widths: Vec<f32> = text.chars().map(|c| f.glyph_width(font, c)).collect();
         if max <= 0.0 || widths.iter().sum::<f32>() <= max {
@@ -735,9 +739,28 @@ fn source_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
     }
 }
 
-/// The trim range; elided to the column like the other cells, in full in the tooltip.
+/// The trim range, or what the editor did in a few words; elided to the column like the
+/// other cells, in full in the tooltip.
 fn trim_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
     let text = j.trim_label();
+    if let Some(edit) = crate::editor::cell_label(j.info.as_ref(), j.trim, &j.edit) {
+        let r = cell_label(ui, &edit, theme::ACCENT_TEXT);
+        let mut tip = vec![format!("Edited: {edit}")];
+        if j.trim != Trim::NONE {
+            tip.push(format!("Trim: {text}"));
+        }
+        if let Some(info) = &j.info {
+            let kept = edited_duration(&segments(info, j.trim, &j.edit));
+            tip.push(format!(
+                "Length: {} of {}",
+                fmt_dur(kept),
+                fmt_dur(info.duration)
+            ));
+        }
+        tip.push("Double-click to open the editor".into());
+        r.on_hover_text(tip.join("\n"));
+        return;
+    }
     let r = cell_label(ui, &text, muted);
     if j.trim != Trim::NONE {
         r.on_hover_text(format!("Trim: {text}"));
@@ -745,6 +768,13 @@ fn trim_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
 }
 
 fn plan_cell(ui: &mut egui::Ui, j: &JobView) {
+    if j.edit.is_lossless() && j.info.is_some() {
+        cell_label(ui, "Cut only, no quality loss", theme::quality_color("CQ")).on_hover_text(
+            "The video is copied, not compressed: very fast, and the target size and the \
+             other settings don't apply. Parts start at a keyframe.",
+        );
+        return;
+    }
     let Some(p) = &j.plan else {
         ui.label(j.plan_label());
         return;

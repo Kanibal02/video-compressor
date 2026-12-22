@@ -39,6 +39,7 @@ macro_rules! probe_ui {
 mod app;
 mod backend;
 mod bottom_bar;
+mod editor;
 mod host;
 mod logging;
 mod persist;
