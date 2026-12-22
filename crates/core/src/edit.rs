@@ -209,9 +209,10 @@ impl Edit {
         self.cuts.is_empty() && !self.has_effects() && !self.lossless
     }
 
-    /// Something that changes the picture, so the video has to be encoded.
+    /// Something that changes the picture, so the video has to be encoded. A text without any
+    /// letters doesn't: one forgotten in the list must not turn "Cut only" into an encode.
     pub fn has_effects(&self) -> bool {
-        !self.overlays.is_empty() || self.zoom.iter().any(|k| k.zoom > 1.0)
+        self.overlays.iter().any(Overlay::draws) || self.zoom.iter().any(|k| k.zoom > 1.0)
     }
 
     /// The visible part of the frame at `t`, like [`view_at`], with the zoom's span and eases:
@@ -298,6 +299,14 @@ fn lerp_at<K, const N: usize>(
 }
 
 impl Overlay {
+    /// False for a text with nothing but spaces in it (the dark box is drawn for letters only).
+    pub fn draws(&self) -> bool {
+        match &self.kind {
+            OverlayKind::Text { text, .. } => !text.trim().is_empty(),
+            OverlayKind::Blur { .. } => true,
+        }
+    }
+
     /// Centre `(x, y)` at `t`, fractions of the frame.
     pub fn center_at(&self, t: f64) -> (f64, f64) {
         let [x, y] = lerp_at(&self.keys, t, |k| k.t, |k| [k.x, k.y]).unwrap_or([0.5, 0.5]);
@@ -467,6 +476,24 @@ mod tests {
         assert!((o.opacity_at(2.5) - 0.4).abs() < 1e-12);
         assert!((o.opacity_at(3.5) - 0.8).abs() < 1e-12);
         assert!((o.opacity_at(5.0) - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn an_empty_text_is_no_effect() {
+        let with = |text: &str| Edit {
+            overlays: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": 1, "type": "text", "text": text, "size": 0.1, "color": [255, 255, 255],
+                    "bold": false, "background": true, "span": {"start": 0.0, "end": 2.0},
+                    "w": 0.1, "h": 0.1, "keys": [{"t": 0.0, "x": 0.5, "y": 0.5}]
+                }))
+                .unwrap(),
+            ],
+            lossless: true,
+            ..Default::default()
+        };
+        assert!(with(" \n").is_lossless() && !with(" \n").is_keep_quality());
+        assert!(!with("Hi").is_lossless() && with("Hi").is_keep_quality());
     }
 
     #[test]
