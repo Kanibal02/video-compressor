@@ -413,7 +413,7 @@ impl Editor {
         if !self.dirty() {
             return Some(Outcome::Close);
         }
-        let trim = self.doc.trim(self.info.duration);
+        let trim = self.doc.stored_trim(self.info.duration);
         Some(Outcome::Store(
             self.id,
             trim,
@@ -864,6 +864,10 @@ impl Editor {
     pub fn test_value(&self, key: &str) -> serde_json::Value {
         match key {
             "time" => fmt_time(self.now()).into(),
+            "at_out" => {
+                let left = self.doc.end - self.now();
+                (left > 0.0 && left < model::frame(self.fps) * 1.5).into()
+            }
             "summary" => model::summary(&self.parts(), self.info.duration).into(),
             "cuts" => self.doc.edit.cuts.len().into(),
             "overlays" => self.doc.edit.overlays.len().into(),

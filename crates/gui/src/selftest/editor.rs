@@ -170,6 +170,14 @@ pub fn editor_script(real: bool) -> Vec<Step> {
     s.extend(key(Key::Space));
     s.push(expect("editor.playing", "false"));
 
+    if real {
+        // Reaching OUT stops on the last picture kept (18 s is the first one gone).
+        s.extend(playhead(17.6));
+        s.extend(key(Key::Space));
+        s.extend([wait(3.0), expect("editor.playing", "false")]);
+        s.push(expect("editor.at_out", "true"));
+    }
+
     // Esc asks before throwing the changes away; "No" goes on.
     s.extend(key(Key::Escape));
     s.push(expect("editor.question", "true"));
