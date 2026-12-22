@@ -42,6 +42,9 @@ egui_extras = { version = "0.38", default-features = false }
 # The same egui-winit eframe uses (input, IME, clipboard and cursors for the CPU host).
 egui-winit = { version = "0.38", default-features = false }
 egui_system_font_provider = "0.38"
+# Checks a font file before egui gets it (egui panics on one it can't read). The same version
+# egui uses.
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
 log = "0.4"

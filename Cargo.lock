@@ -3628,6 +3628,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "sha2",
+ "skrifa",
  "softbuffer",
  "vidcomp-core",
  "vidcomp-player",

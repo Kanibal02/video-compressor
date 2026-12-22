@@ -18,7 +18,7 @@ const HEADERS: [&str; 6] = [
     "File",
     "Source",
     "Output plan",
-    "Trim",
+    "Cut / edit",
     "Progress",
     "Result",
 ];
@@ -26,8 +26,8 @@ const ROW_HEIGHT: f32 = 32.0;
 /// The File column takes what is left, but never less than this.
 const FILE_MIN: f32 = 120.0;
 /// Preferred and minimum widths of the other columns (Source .. Result).
-const COL_PREF: [f32; 5] = [172.0, 210.0, 104.0, 130.0, 105.0];
-const COL_MIN: [f32; 5] = [60.0, 80.0, 40.0, 90.0, 60.0];
+const COL_PREF: [f32; 5] = [172.0, 200.0, 122.0, 130.0, 105.0];
+const COL_MIN: [f32; 5] = [56.0, 66.0, 74.0, 78.0, 56.0];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueueAction {
@@ -92,12 +92,9 @@ impl ColumnFit {
         } else {
             60.0
         };
-        let pref: f32 = COL_PREF.iter().sum();
-        let scale = ((width - overhead - FILE_MIN) / pref).clamp(0.0, 1.0);
-        let mut widths = COL_PREF;
-        for (w, min) in widths.iter_mut().zip(COL_MIN) {
-            *w = (*w * scale).max(min);
-        }
+        let room = (width - overhead - FILE_MIN).max(0.0);
+        let widths = share(room);
+        let scale = room / COL_PREF.iter().sum::<f32>();
         let shrank = self.width > 0.0 && width < self.width - 0.5;
         let grew = self.width > 0.0 && width > self.width + 0.5;
         // Only on a size change: a column the user dragged wider is left alone.
@@ -117,6 +114,26 @@ impl ColumnFit {
             self.overhead = (width - used.iter().sum::<f32>()).max(0.0);
         }
     }
+}
+
+/// The preferred widths, or as much of them as fits `room`: all shrink by the same share, but
+/// none below its minimum (the others make up for it).
+fn share(room: f32) -> [f32; 5] {
+    let at =
+        |scale: f32| -> [f32; 5] { std::array::from_fn(|i| (COL_PREF[i] * scale).max(COL_MIN[i])) };
+    let (mut low, mut high) = (0.0, 1.0);
+    if at(1.0).iter().sum::<f32>() <= room {
+        return COL_PREF;
+    }
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0;
+        if at(mid).iter().sum::<f32>() <= room {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    at(low)
 }
 
 /// The 1.x app's trim field text: whole seconds as `m:ss`, anything else with 2 decimals.
@@ -255,7 +272,7 @@ impl QueueView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, rows: &[JobView]) -> Vec<QueueAction> {
         let mut out = Vec::new();
-        self.toolbar(ui, rows.len(), &mut out);
+        self.toolbar(ui, rows, &mut out);
         ui.add_space(6.0);
         let table_rect = ui.available_rect_before_wrap();
         egui::Frame::new()
@@ -271,7 +288,10 @@ impl QueueView {
         if rows.is_empty() {
             // Every line centred, like the 1.x label (`Align2` alone only centres the block).
             let mut job = egui::text::LayoutJob::simple(
-                "Drop videos or folders here\n\nor use  + Add files".to_owned(),
+                "Drop videos or folders here\n\nor use  + Add files\n\n\
+                 Then compress them, or press  Edit  to cut them,\n\
+                 blur something, add text or zoom in"
+                    .to_owned(),
                 FontId::proportional(17.0),
                 theme::FAINT,
                 f32::INFINITY,
@@ -286,7 +306,8 @@ impl QueueView {
         out
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, count: usize, out: &mut Vec<QueueAction>) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, rows: &[JobView], out: &mut Vec<QueueAction>) {
+        let count = rows.len();
         let lead = |ui: &mut egui::Ui| {
             ui.label(
                 RichText::new("Queue")
@@ -321,7 +342,32 @@ impl QueueView {
                 "Remove every file (only finished ones while compressing)",
             ),
         ];
+        // One selected file that isn't being compressed.
+        let mut picked = rows.iter().filter(|j| self.selected.contains(&j.id));
+        let (one, more) = (picked.next(), picked.next().is_some());
+        let editable = one.filter(|j| !more && j.can_trim());
+        let edit_tip = if editable.is_some() {
+            "Cut the selected video, or add blur, text and zoom"
+        } else if more {
+            "Select just one file to edit it"
+        } else if one.is_some_and(|j| j.status.is_busy()) {
+            "This file is being worked on"
+        } else if one.is_some() {
+            "This file could not be read"
+        } else {
+            "Click a file in the list first, then edit it here"
+        };
         trailing_row(ui, "toolbar", lead, |ui| {
+            // Five buttons have to fit the narrowest window.
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding.x = 8.0;
+            let r = edit_button(ui, "Edit video", editable.is_some());
+            crate::probe_ui!(ui, r, "btn:Edit video");
+            if crate::widgets::tip(r, edit_tip).clicked()
+                && let Some(j) = editable
+            {
+                out.push(QueueAction::Edit(j.id));
+            }
             for (label, action, tip) in buttons {
                 let r = ui.add(egui::Button::new(label).min_size(Vec2::new(0.0, 30.0)));
                 crate::probe_ui!(ui, r, "btn:{label}");
@@ -340,6 +386,7 @@ impl QueueView {
         let mut click: Option<(usize, Modifiers)> = None;
         let mut menu: Option<MenuChoice> = None;
         let mut double: Option<usize> = None;
+        let mut edit: Option<JobId> = None;
         let selected = &self.selected;
         let key_menu = self.key_menu;
         let mut key_menu_opened = false;
@@ -403,7 +450,11 @@ impl QueueView {
                     crate::probe!(&ctx, rect, "plan{i}");
                 }
                 cell(r);
-                let (rect, r) = row.col(|ui| trim_cell(ui, j, muted));
+                let (rect, r) = row.col(|ui| {
+                    if edit_cell(ui, j, muted) {
+                        edit = Some(j.id);
+                    }
+                });
                 if i < 40 {
                     crate::probe!(&ctx, rect, "trim{i}");
                 }
@@ -466,6 +517,12 @@ impl QueueView {
 
         if let Some((i, m)) = click {
             self.click(rows, i, m);
+        }
+        if let Some(id) = edit {
+            // Selected as well, so it is easy to find again afterwards.
+            self.selected = HashSet::from([id]);
+            self.anchor = Some(id);
+            out.push(QueueAction::Edit(id));
         }
         if let Some(i) = double {
             let j = &rows[i];
@@ -634,7 +691,7 @@ fn context_menu(ui: &mut egui::Ui, jobs: &[&JobView]) -> Option<MenuChoice> {
     let idle: Vec<&&JobView> = jobs.iter().filter(|j| !j.status.is_busy()).collect();
     if let Some(j) = one.filter(|j| j.info.is_some() && !j.status.is_busy()) {
         ui.separator();
-        if item(ui, "Cut / edit...") {
+        if item(ui, "Edit (cut, blur, text, zoom)...") {
             choice = Some(QueueAction::Edit(j.id));
         }
         if item(ui, "Set trim...") {
@@ -739,32 +796,104 @@ fn source_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
     }
 }
 
-/// The trim range, or what the editor did in a few words; elided to the column like the
-/// other cells, in full in the tooltip.
-fn trim_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
-    let text = j.trim_label();
-    if let Some((edit, full)) = crate::editor::cell_label(j.info.as_ref(), j.trim, &j.edit) {
-        let r = cell_label(ui, &edit, theme::ACCENT_TEXT);
-        let mut tip = vec![format!("Edited: {full}")];
-        if j.trim != Trim::NONE {
-            tip.push(format!("Trim: {text}"));
-        }
-        if let Some(info) = &j.info {
-            let kept = edited_duration(&segments(info, j.trim, &j.edit));
-            tip.push(format!(
-                "Length: {} of {}",
-                fmt_dur(kept),
-                fmt_dur(info.duration)
-            ));
-        }
-        tip.push("Double-click to open the editor".into());
-        r.on_hover_text(tip.join("\n"));
-        return;
+/// The button that opens the editor: "Edit", or what was done there or trimmed in a few words
+/// (in full in the tooltip). True when clicked. A file that can't be edited now only shows the
+/// text.
+fn edit_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) -> bool {
+    let trim = j.trim_label();
+    let edited = crate::editor::cell_label(j.info.as_ref(), j.trim, &j.edit);
+    let trimmed = j.trim != Trim::NONE;
+    let mut tip = Vec::new();
+    if let Some((_, full)) = &edited {
+        tip.push(format!("Edited: {full}"));
     }
-    let r = cell_label(ui, &text, muted);
-    if j.trim != Trim::NONE {
-        r.on_hover_text(format!("Trim: {text}"));
+    if trimmed {
+        tip.push(format!("Trim: {trim}"));
     }
+    if let Some(info) = j.info.as_ref().filter(|_| !tip.is_empty()) {
+        let kept = edited_duration(&segments(info, j.trim, &j.edit));
+        tip.push(format!(
+            "Length: {} of {}",
+            fmt_dur(kept),
+            fmt_dur(info.duration)
+        ));
+    }
+    let done = edited.map(|(short, _)| short).or(trimmed.then_some(trim));
+    if !j.can_trim() {
+        let r = cell_label(ui, done.as_deref().unwrap_or("-"), muted);
+        if !tip.is_empty() {
+            r.on_hover_text(tip.join("\n"));
+        }
+        return false;
+    }
+    tip.push(if done.is_some() {
+        "Click to change it in the editor".into()
+    } else {
+        "Cut this video, or add blur, text and zoom".to_owned()
+    });
+    let size = Vec2::new(ui.available_width().max(24.0), ROW_HEIGHT - 8.0);
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    let hot = r.hovered() || r.has_focus();
+    let (fill, line) = if hot {
+        (theme::ACCENT.gamma_multiply(0.55), theme::ACCENT_HOVER)
+    } else {
+        (theme::BANNER, theme::ACCENT.gamma_multiply(0.75))
+    };
+    ui.painter().rect(
+        rect,
+        6.0,
+        fill,
+        egui::Stroke::new(1.0, line),
+        egui::StrokeKind::Inside,
+    );
+    let color = match done {
+        Some(_) if !hot => theme::ACCENT_TEXT,
+        _ => theme::TEXT_BRIGHT,
+    };
+    let icon = rect.left_center() + Vec2::new(15.0, 0.0);
+    crate::editor::draw_scissors(ui.painter(), icon, color);
+    let font = FontId::proportional(theme::BODY - 0.5);
+    let text = done.as_deref().unwrap_or("Edit");
+    let shown = elide_middle(ui, text, &font, rect.width() - 32.0);
+    ui.painter()
+        .with_clip_rect(rect.intersect(ui.clip_rect()))
+        .text(
+            rect.left_center() + Vec2::new(27.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            shown.as_ref(),
+            font,
+            color,
+        );
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Edit {}", j.name))
+    });
+    r.on_hover_text(tip.join("\n")).clicked()
+}
+
+/// A button with scissors.
+fn edit_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let pad = ui.spacing().button_padding;
+        let (fill, line) = (theme::BANNER, theme::ACCENT.gamma_multiply(0.75));
+        if enabled {
+            let v = &mut ui.visuals_mut().widgets.inactive;
+            (v.weak_bg_fill, v.bg_stroke.color) = (fill, line);
+        }
+        // The leading space is where the icon goes.
+        let r = ui.add_enabled(
+            enabled,
+            egui::Button::new(format!("      {text}")).min_size(Vec2::new(0.0, 30.0)),
+        );
+        let color = if enabled {
+            theme::TEXT_BRIGHT
+        } else {
+            theme::FAINT
+        };
+        let icon = r.rect.left_center() + Vec2::new(pad.x + 7.0, 0.0);
+        crate::editor::draw_scissors(ui.painter(), icon, color);
+        r
+    })
+    .inner
 }
 
 fn plan_cell(ui: &mut egui::Ui, j: &JobView) {

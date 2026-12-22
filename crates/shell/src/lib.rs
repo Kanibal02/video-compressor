@@ -8,6 +8,7 @@
 //! - [`reveal_in_explorer`], [`open_with_default_app`], [`open_url`], [`beep`].
 //! - Shortcuts: [`create_shortcut`], [`read_shortcut`] and the "Send to" entry
 //!   ([`sendto_install`], [`sendto_remove`], [`sendto_installed`]).
+//! - [`installed_fonts`]: font families with their files.
 //! - [`set_app_user_model_id`] for taskbar grouping, [`is_dark_mode`] for the system theme.
 //!
 //! The app is Windows-only; on other targets everything compiles and returns
@@ -32,6 +33,7 @@
 pub mod clipboard;
 mod desktop;
 mod error;
+mod fonts;
 mod instance;
 mod shortcut;
 #[cfg(windows)]
@@ -42,6 +44,7 @@ pub use desktop::{
     reveal_in_explorer, set_app_user_model_id,
 };
 pub use error::{Error, Result};
+pub use fonts::{FontFamily, installed_fonts};
 pub use instance::{Instance, MAX_MESSAGE_BYTES, Startup, acquire};
 pub use shortcut::{
     SHORTCUT_DESCRIPTION, SHORTCUT_NAME, Shortcut, create_shortcut, read_shortcut, sendto_dir,

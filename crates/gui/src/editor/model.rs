@@ -1,6 +1,7 @@
 //! The editor's logic without any UI: the document and its undo history, cutting, position
 //! and zoom keys, and frame/time rounding.
 
+use super::Item;
 use std::sync::Arc;
 use vidcomp_core::{
     BlurShape, Edit, MAX_ZOOM, MediaInfo, Overlay, OverlayKind, PosKey, Span, Trim, ZoomKey,
@@ -56,7 +57,7 @@ impl Doc {
     pub fn stored_edit(&self) -> Edit {
         let mut e = self.edit.clone();
         if e.zoom.iter().all(|k| k.zoom <= 1.0) {
-            e.zoom.clear();
+            clear_zoom(&mut e);
         }
         e
     }
@@ -135,7 +136,7 @@ impl Doc {
         let id = self.next_id();
         // At the very end it would have no time to be seen in.
         let t = t.min(last_frame(info.fps, info.duration));
-        let (vx, vy, size) = view_at(&self.edit.zoom, t);
+        let (vx, vy, size) = self.edit.view_at(t);
         let (mut x, mut y, mut w, mut h) = (0.5, 0.5, 0.0, 0.0);
         if let OverlayKind::Blur { .. } = kind {
             // Square in pixels, so the ellipse starts as a circle. Text isn't zoomed, a blur
@@ -172,6 +173,198 @@ impl Doc {
         Some(new_id)
     }
 
+    // ---- what blurs, texts and the zoom have in common on the timeline
+
+    /// Zooms in at `t`, until the end of the video, with short eases.
+    pub fn add_zoom(&mut self, t: f64, info: &MediaInfo) {
+        let t = t.min(last_frame(info.fps, info.duration));
+        self.edit.zoom = vec![ZoomKey {
+            t,
+            zoom: 2.0,
+            x: 0.5,
+            y: 0.5,
+        }];
+        let span = Span::new(t, info.duration.max(t));
+        self.edit.zoom_span = Some(span);
+        let ease = ZOOM_EASE.min(span.len() / 2.0);
+        (self.edit.zoom_ease_in, self.edit.zoom_ease_out) = (ease, ease);
+    }
+
+    pub fn remove_item(&mut self, item: Item) {
+        match item {
+            Item::Overlay(id) => self.edit.overlays.retain(|o| o.id != id),
+            Item::Zoom => clear_zoom(&mut self.edit),
+        }
+    }
+
+    /// Everything in the order of the timeline's rows.
+    pub fn items(&self) -> Vec<Item> {
+        let overlays = self.edit.overlays.iter().map(|o| Item::Overlay(o.id));
+        let zoom = (!self.edit.zoom.is_empty()).then_some(Item::Zoom);
+        overlays.chain(zoom).collect()
+    }
+
+    /// When an effect applies; a zoom without a time of its own always does.
+    pub fn span(&self, item: Item, duration: f64) -> Option<Span> {
+        match item {
+            Item::Overlay(id) => self.overlay(id).map(|o| o.span),
+            Item::Zoom => (!self.edit.zoom.is_empty())
+                .then(|| self.edit.zoom_span.unwrap_or(Span::new(0.0, duration))),
+        }
+    }
+
+    /// Changes when an effect applies; fades that no longer fit get shorter.
+    pub fn set_span(&mut self, item: Item, span: Span) {
+        match item {
+            Item::Overlay(id) => {
+                if let Some(o) = self.overlay_mut(id) {
+                    o.span = span;
+                }
+            }
+            Item::Zoom => self.edit.zoom_span = Some(span),
+        }
+        let (a, b) = self.fades(item);
+        self.set_fades(item, fit_fades(a, b, span.len()));
+    }
+
+    /// Seconds of fade (or ease) in and out.
+    pub fn fades(&self, item: Item) -> (f64, f64) {
+        match item {
+            Item::Overlay(id) => self
+                .overlay(id)
+                .map_or((0.0, 0.0), |o| (o.fade_in, o.fade_out)),
+            Item::Zoom if self.edit.zoom_span.is_some() => {
+                (self.edit.zoom_ease_in, self.edit.zoom_ease_out)
+            }
+            Item::Zoom => (0.0, 0.0),
+        }
+    }
+
+    pub fn set_fades(&mut self, item: Item, (a, b): (f64, f64)) {
+        match item {
+            Item::Overlay(id) => {
+                if let Some(o) = self.overlay_mut(id) {
+                    (o.fade_in, o.fade_out) = (a, b);
+                }
+            }
+            Item::Zoom => (self.edit.zoom_ease_in, self.edit.zoom_ease_out) = (a, b),
+        }
+    }
+
+    /// The times of an effect's keys.
+    pub fn key_times(&self, item: Item) -> Vec<f64> {
+        match item {
+            Item::Overlay(id) => self
+                .overlay(id)
+                .map_or_else(Vec::new, |o| o.keys.iter().map(|k| k.t).collect()),
+            Item::Zoom => self.edit.zoom.iter().map(|k| k.t).collect(),
+        }
+    }
+
+    /// Moves key `i`, which stays between its neighbours. Returns where it ended up.
+    pub fn move_key(&mut self, item: Item, i: usize, t: f64, fps: f64, duration: f64) -> f64 {
+        let times = self.key_times(item);
+        let before = i.checked_sub(1).and_then(|p| times.get(p));
+        let low = before.map_or(0.0, |p| p + frame(fps));
+        let high = times
+            .get(i + 1)
+            .map_or(last_frame(fps, duration), |n| n - frame(fps));
+        let t = t.min(high).max(low);
+        match item {
+            Item::Overlay(id) => {
+                if let Some(k) = self.overlay_mut(id).and_then(|o| o.keys.get_mut(i)) {
+                    k.t = t;
+                }
+            }
+            Item::Zoom => {
+                if let Some(k) = self.edit.zoom.get_mut(i) {
+                    k.t = t;
+                }
+            }
+        }
+        t
+    }
+
+    /// Moves an effect in time by `dt` with its keys; all of it stays inside the video.
+    pub fn shift(&mut self, item: Item, dt: f64, duration: f64) {
+        let Some(span) = self.span(item, duration) else {
+            return;
+        };
+        let dt = dt.min(duration - span.end).max(-span.start);
+        let moved = Span::new(span.start + dt, span.end + dt);
+        match item {
+            Item::Overlay(id) => {
+                if let Some(o) = self.overlay_mut(id) {
+                    o.span = moved;
+                    o.keys.iter_mut().for_each(|k| k.t += dt);
+                }
+            }
+            Item::Zoom => {
+                if dt != 0.0 {
+                    self.edit.zoom_span = Some(moved);
+                    self.edit.zoom.iter_mut().for_each(|k| k.t += dt);
+                }
+            }
+        }
+    }
+
+    /// Cuts an effect in two at `t`; together they look as before. Returns the second half.
+    pub fn split(&mut self, id: u32, t: f64, fps: f64) -> Option<u32> {
+        let new_id = self.next_id();
+        let i = self.edit.overlays.iter().position(|o| o.id == id)?;
+        let first = &mut self.edit.overlays[i];
+        let least = frame(fps) * 0.5;
+        if t < first.span.start + least || t > first.span.end - least {
+            return None;
+        }
+        let (x, y) = first.center_at(t);
+        let at = PosKey { t, x, y };
+        let mut second = first.clone();
+        second.id = new_id;
+        second.span.start = t;
+        second.fade_in = 0.0;
+        second.fade_out = second.fade_out.min(second.span.len());
+        first.span.end = t;
+        first.fade_out = 0.0;
+        first.fade_in = first.fade_in.min(first.span.len());
+        if first.keys.len() > 1 {
+            first.keys.retain(|k| k.t < t - least);
+            first.keys.push(at);
+            second.keys.retain(|k| k.t > t + least);
+            second.keys.insert(0, at);
+        }
+        self.edit.overlays.insert(i + 1, second);
+        Some(new_id)
+    }
+
+    /// Puts a copied effect at the playhead, as long as it was if there is room.
+    pub fn paste(&mut self, copied: &Overlay, t: f64, info: &MediaInfo) -> u32 {
+        let id = self.next_id();
+        let t = t.min(last_frame(info.fps, info.duration));
+        let mut o = copied.clone();
+        o.id = id;
+        let dt = t - o.span.start;
+        o.span = Span::new(t, (o.span.end + dt).min(info.duration).max(t));
+        o.keys.iter_mut().for_each(|k| k.t += dt);
+        (o.fade_in, o.fade_out) = fit_fades(o.fade_in, o.fade_out, o.span.len());
+        self.edit.overlays.push(o);
+        id
+    }
+
+    /// Times the ends of `item`'s bar snap to: the playhead, IN, OUT, cuts and other bars.
+    pub fn snap_points(&self, item: Item, playhead: f64, duration: f64) -> Vec<f64> {
+        let mut p = vec![0.0, duration, playhead, self.start, self.end];
+        p.extend(self.edit.cuts.iter().flat_map(|c| [c.start, c.end]));
+        for other in self.items().into_iter().filter(|i| *i != item) {
+            p.extend(
+                self.span(other, duration)
+                    .iter()
+                    .flat_map(|s| [s.start, s.end]),
+            );
+        }
+        p
+    }
+
     /// Points where something starts, ends or changes: where Up and Down jump to.
     pub fn edit_points(&self, duration: f64) -> Vec<f64> {
         let mut p = vec![0.0, self.start, self.end, duration];
@@ -182,6 +375,9 @@ impl Doc {
                 p.extend(o.keys.iter().map(|k| k.t));
             }
         }
+        if !self.edit.zoom.is_empty() {
+            p.extend(self.edit.zoom_span.iter().flat_map(|s| [s.start, s.end]));
+        }
         if self.edit.zoom.len() > 1 {
             p.extend(self.edit.zoom.iter().map(|k| k.t));
         }
@@ -189,6 +385,44 @@ impl Doc {
         p.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
         p
     }
+}
+
+/// Seconds a new zoom takes to zoom in, and out again at its end.
+pub const ZOOM_EASE: f64 = 0.5;
+
+fn clear_zoom(e: &mut Edit) {
+    e.zoom.clear();
+    e.zoom_span = None;
+    (e.zoom_ease_in, e.zoom_ease_out) = (0.0, 0.0);
+}
+
+/// Shortens fades that together are longer than the effect, both by the same share.
+pub fn fit_fades(a: f64, b: f64, len: f64) -> (f64, f64) {
+    let sum = a + b;
+    if sum <= len || sum <= 0.0 {
+        return (a, b);
+    }
+    let f = (len / sum).max(0.0);
+    (a * f, b * f)
+}
+
+/// The nearest of `points` within `reach` seconds of `t`.
+pub fn snap(t: f64, points: &[f64], reach: f64) -> Option<f64> {
+    points
+        .iter()
+        .copied()
+        .filter(|p| (p - t).abs() <= reach)
+        .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+}
+
+/// How far to move a whole bar: `dt`, or as much as brings its start or end onto a point.
+/// Also returns the point.
+pub fn snap_move(span: Span, dt: f64, points: &[f64], reach: f64) -> (f64, Option<f64>) {
+    let ends = [span.start, span.end];
+    ends.into_iter()
+        .filter_map(|e| Some((e, snap(e + dt, points, reach)?)))
+        .min_by(|a, b| (a.1 - a.0 - dt).abs().total_cmp(&(b.1 - b.0 - dt).abs()))
+        .map_or((dt, None), |(e, p)| (p - e, Some(p)))
 }
 
 /// Sorted, with overlapping and touching spans joined and empty ones dropped.
@@ -772,6 +1006,110 @@ mod tests {
         assert_ne!(copy, id);
         assert_eq!(d.duplicate(99), None);
         assert_eq!(d.edit_points(20.0), [0.0, 4.0, 20.0]);
+    }
+
+    #[test]
+    fn bars_move_with_their_keys_and_stay_inside() {
+        let mut d = doc();
+        let id = d.add_overlay(blur(), 4.0, &info());
+        let item = Item::Overlay(id);
+        let o = d.overlay_mut(id).unwrap();
+        o.span = Span::new(4.0, 8.0);
+        o.keys = vec![
+            PosKey {
+                t: 4.0,
+                x: 0.0,
+                y: 0.5,
+            },
+            PosKey {
+                t: 8.0,
+                x: 1.0,
+                y: 0.5,
+            },
+        ];
+        d.shift(item, 2.0, 20.0);
+        assert_eq!(d.span(item, 20.0), Some(Span::new(6.0, 10.0)));
+        assert_eq!(d.key_times(item), [6.0, 10.0]);
+        // Stops at the ends of the video instead of getting shorter.
+        d.shift(item, 99.0, 20.0);
+        assert_eq!(d.key_times(item), [16.0, 20.0]);
+        d.shift(item, -99.0, 20.0);
+        assert_eq!(d.span(item, 20.0), Some(Span::new(0.0, 4.0)));
+        // Keys don't pass each other.
+        assert_eq!(d.move_key(item, 0, 9.0, FPS, 20.0), 4.0 - 0.02);
+        assert_eq!(d.move_key(item, 1, 1.0, FPS, 20.0), 4.0);
+        assert_eq!(d.move_key(item, 1, 99.0, FPS, 20.0), 19.98);
+        assert_eq!(d.move_key(item, 0, -1.0, FPS, 20.0), 0.0);
+        // Fades give way when the bar gets shorter.
+        d.set_fades(item, (1.0, 3.0));
+        d.set_span(item, Span::new(0.0, 2.0));
+        assert_eq!(d.fades(item), (0.5, 1.5));
+    }
+
+    #[test]
+    fn a_split_looks_as_before() {
+        let mut d = doc();
+        let id = d.add_overlay(blur(), 2.0, &info());
+        let o = d.overlay_mut(id).unwrap();
+        o.span = Span::new(2.0, 10.0);
+        (o.fade_in, o.fade_out) = (1.0, 2.0);
+        o.keys = vec![
+            PosKey {
+                t: 2.0,
+                x: 0.0,
+                y: 0.5,
+            },
+            PosKey {
+                t: 10.0,
+                x: 0.8,
+                y: 0.5,
+            },
+        ];
+        let whole = o.clone();
+        assert_eq!(d.split(id, 2.0, FPS), None);
+        assert_eq!(d.split(id, 15.0, FPS), None);
+        let b = d.split(id, 5.0, FPS).unwrap();
+        let halves = [
+            d.overlay(id).unwrap().clone(),
+            d.overlay(b).unwrap().clone(),
+        ];
+        for i in 0..100 {
+            let t = 1.0 + f64::from(i) * 0.1;
+            let sum: f64 = halves.iter().map(|o| o.opacity_at(t)).sum();
+            assert!((sum - whole.opacity_at(t)).abs() < 1e-9, "{t}");
+            if let Some(h) = halves.iter().find(|h| h.span.contains(t)) {
+                assert!(
+                    (h.center_at(t).0 - whole.center_at(t).0).abs() < 1e-9,
+                    "{t}"
+                );
+            }
+        }
+        let p = d.paste(&halves[1], 17.0, &info());
+        let o = d.overlay(p).unwrap();
+        assert_eq!(o.span, Span::new(17.0, 20.0));
+        assert_eq!(o.keys[0].t, 17.0);
+    }
+
+    #[test]
+    fn ends_snap_to_what_is_near() {
+        let mut d = doc();
+        d.cut(6.0, 7.0, FPS, 20.0);
+        d.add_zoom(3.0, &info());
+        assert_eq!(d.fades(Item::Zoom), (0.5, 0.5));
+        let id = d.add_overlay(blur(), 9.0, &info());
+        let p = d.snap_points(Item::Overlay(id), 12.0, 20.0);
+        assert_eq!(snap(3.05, &p, 0.1), Some(3.0));
+        assert_eq!(snap(6.95, &p, 0.1), Some(7.0));
+        assert_eq!(snap(12.2, &p, 0.1), None);
+        // Its own start is no target.
+        assert_eq!(snap(9.0, &p, 0.1), None);
+        // A whole bar takes the nearer of its two ends.
+        let (dt, at) = snap_move(Span::new(9.0, 10.0), 1.96, &p, 0.1);
+        assert_eq!(at, Some(12.0));
+        assert!((dt - 2.0).abs() < 1e-9);
+        assert_eq!(snap_move(Span::new(9.0, 10.0), 0.5, &p, 0.1), (0.5, None));
+        d.remove_item(Item::Zoom);
+        assert_eq!((d.edit.zoom_span, d.edit.zoom_ease_in), (None, 0.0));
     }
 
     #[test]

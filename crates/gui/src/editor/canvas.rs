@@ -12,9 +12,7 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use vidcomp_core::{
-    BlurShape, MAX_ZOOM, MediaInfo, Overlay, OverlayKind, PosKey, blur_radius, view_at,
-};
+use vidcomp_core::{BlurShape, MAX_ZOOM, MediaInfo, Overlay, OverlayKind, PosKey, blur_radius};
 use vidcomp_player::Frame;
 
 /// Half the side of a corner handle, and how far around it still counts.
@@ -35,7 +33,11 @@ pub struct Scene<'a> {
     pub playing: bool,
     pub frame: Option<Arc<Frame>>,
     pub error: Option<String>,
+    /// The font to draw each text with, by the overlay's id.
+    pub families: &'a Families,
 }
+
+pub type Families = HashMap<u32, FontFamily>;
 
 #[derive(Debug, Clone, Copy)]
 enum Drag {
@@ -69,7 +71,7 @@ pub struct Canvas {
 pub struct Mapping {
     /// The visible picture on screen.
     pub rect: Rect,
-    /// `(x, y, size)` as [`view_at`] gives it.
+    /// `(x, y, size)` as `Edit::view_at` gives it.
     pub view: (f64, f64, f64),
 }
 
@@ -127,13 +129,21 @@ fn color_image(f: &Frame) -> ColorImage {
 }
 
 /// The picture inside `rect` as a rectangle or an ellipse; `uv` maps a screen position.
-fn textured(texture: &TextureHandle, rect: Rect, round: bool, uv: impl Fn(Pos2) -> Pos2) -> Shape {
+///
+/// `tint` makes it see-through.
+fn textured(
+    texture: &TextureHandle,
+    rect: Rect,
+    round: bool,
+    tint: Color32,
+    uv: impl Fn(Pos2) -> Pos2,
+) -> Shape {
     let mut mesh = Mesh::with_texture(texture.id());
     let mut add = |p: Pos2| {
         mesh.vertices.push(Vertex {
             pos: p,
             uv: uv(p),
-            color: Color32::WHITE,
+            color: tint,
         });
     };
     if round {
@@ -229,7 +239,7 @@ impl Canvas {
 
         let map = Mapping {
             rect,
-            view: view_at(&s.doc.edit.zoom, t),
+            view: s.doc.edit.view_at(t),
         };
         if let Some(frame) = &s.frame {
             let id = self.upload(&ctx, frame);
@@ -239,7 +249,11 @@ impl Canvas {
         }
         let ids: Vec<u32> = s.doc.edit.overlays.iter().map(|o| o.id).collect();
         self.blurs.retain(|id, _| ids.contains(id));
-        for o in s.doc.edit.overlays.iter().filter(|o| o.span.contains(t)) {
+        for o in s.doc.edit.overlays.iter() {
+            let opacity = o.opacity_at(t) as f32;
+            if opacity <= 0.0 {
+                continue;
+            }
             let OverlayKind::Blur { shape, strength } = o.kind else {
                 continue;
             };
@@ -252,6 +266,7 @@ impl Canvas {
                     &b.texture,
                     on_screen,
                     shape == BlurShape::Ellipse,
+                    Color32::WHITE.gamma_multiply(opacity),
                     |p| {
                         let (x, y) = map.to_frame(p);
                         pos2(
@@ -262,8 +277,8 @@ impl Canvas {
                 ));
             }
         }
-        for o in s.doc.edit.overlays.iter().filter(|o| o.span.contains(t)) {
-            draw_text(&painter, o, t, rect);
+        for o in s.doc.edit.overlays.iter() {
+            draw_text(&painter, o, t, rect, s.families);
         }
 
         if s.frame.is_none() {
@@ -296,7 +311,7 @@ impl Canvas {
         match s.selection.item() {
             Some(Item::Overlay(id)) => {
                 let Some(o) = s.doc.overlay(id) else { return };
-                let (rect, blur) = overlay_rect(&painter, o, t, map);
+                let (rect, blur) = overlay_rect(&painter, o, t, map, s.families);
                 if !o.span.contains(t) {
                     // Not visible now: only a hint of where it would be.
                     dashed_rect(&painter, rect, theme::MUTED);
@@ -328,7 +343,12 @@ impl Canvas {
                     Stroke::new(2.0, theme::ACCENT),
                     StrokeKind::Inside,
                 );
-                let label = format!("Zoom {:.1}x · drag to move the view", 1.0 / map.view.2);
+                let label = match s.doc.edit.zoom_span {
+                    Some(span) if !span.contains(t) => {
+                        "No zoom at the playhead: it is outside the zoom's bar".to_owned()
+                    }
+                    _ => format!("Zoom {:.1}x · drag to move the view", 1.0 / map.view.2),
+                };
                 pill(
                     &painter,
                     map.rect.left_top() + vec2(10.0, 10.0),
@@ -350,7 +370,7 @@ impl Canvas {
     ) -> bool {
         let map = Mapping {
             rect,
-            view: view_at(&s.doc.edit.zoom, t),
+            view: s.doc.edit.view_at(t),
         };
         let (down, latest) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
         let mut began = false;
@@ -468,7 +488,7 @@ impl Canvas {
                 .rev()
                 .filter(|o| o.span.contains(t))
                 .find(|o| {
-                    let (rect, blur) = overlay_rect(ui.painter(), o, t, map);
+                    let (rect, blur) = overlay_rect(ui.painter(), o, t, map, s.families);
                     blur == want_blur && rect.expand(3.0).contains(p)
                 })
                 .map(|o| o.id)
@@ -489,7 +509,7 @@ impl Canvas {
             Some(Item::Zoom) => return (Drag::Pan { last: p }, None),
             Some(Item::Overlay(id)) => {
                 if let Some(o) = s.doc.overlay(id).filter(|o| o.span.contains(t)) {
-                    let (rect, blur) = overlay_rect(ui.painter(), o, t, map);
+                    let (rect, blur) = overlay_rect(ui.painter(), o, t, map, s.families);
                     if blur
                         && let Some((_, corner)) = corners(rect)
                             .into_iter()
@@ -536,11 +556,17 @@ fn corners(r: Rect) -> [(Pos2, (f64, f64)); 4] {
 }
 
 /// Where an overlay is on screen, and whether it is a blur.
-fn overlay_rect(painter: &egui::Painter, o: &Overlay, t: f64, map: Mapping) -> (Rect, bool) {
+fn overlay_rect(
+    painter: &egui::Painter,
+    o: &Overlay,
+    t: f64,
+    map: Mapping,
+    families: &Families,
+) -> (Rect, bool) {
     match &o.kind {
         OverlayKind::Blur { .. } => (map.box_rect(o, t), true),
         OverlayKind::Text { .. } => {
-            let (_, rect, _) = text_layout(painter, o, t, map.rect);
+            let (_, rect, _) = text_layout(painter, o, t, map.rect, families);
             (rect.expand(2.0), false)
         }
     }
@@ -553,13 +579,10 @@ fn text_layout(
     o: &Overlay,
     t: f64,
     picture: Rect,
+    families: &Families,
 ) -> (Arc<egui::Galley>, Rect, f32) {
     let OverlayKind::Text {
-        text,
-        size,
-        color,
-        bold,
-        ..
+        text, size, color, ..
     } = &o.kind
     else {
         return (
@@ -569,11 +592,10 @@ fn text_layout(
         );
     };
     let points = (*size as f32 * picture.height()).max(1.0);
-    let family = if *bold {
-        FontFamily::Name(theme::BOLD.into())
-    } else {
-        FontFamily::Proportional
-    };
+    let family = families
+        .get(&o.id)
+        .cloned()
+        .unwrap_or(FontFamily::Proportional);
     // The export drops empty lines at the end, too.
     let shown = match text.trim_end() {
         "" => " ",
@@ -593,26 +615,30 @@ fn text_layout(
     (galley, rect, points)
 }
 
-fn draw_text(painter: &egui::Painter, o: &Overlay, t: f64, picture: Rect) {
+fn draw_text(painter: &egui::Painter, o: &Overlay, t: f64, picture: Rect, families: &Families) {
     let OverlayKind::Text {
         text, background, ..
     } = &o.kind
     else {
         return;
     };
-    if text.trim().is_empty() {
+    let opacity = o.opacity_at(t) as f32;
+    if text.trim().is_empty() || opacity <= 0.0 {
         return;
     }
-    let (galley, rect, points) = text_layout(painter, o, t, picture);
+    let (galley, rect, points) = text_layout(painter, o, t, picture, families);
     if *background {
         painter.rect_filled(
             rect.expand(points * TEXT_PAD),
             0.0,
-            Color32::from_black_alpha(128),
+            Color32::from_black_alpha(128).gamma_multiply(opacity),
         );
     }
     // Centred rows are laid out around x = 0.
-    painter.galley(rect.center_top(), galley, Color32::WHITE);
+    painter.add(
+        egui::epaint::TextShape::new(rect.center_top(), galley, Color32::WHITE)
+            .with_opacity_factor(opacity),
+    );
 }
 
 fn dashed_rect(painter: &egui::Painter, r: Rect, color: Color32) {
