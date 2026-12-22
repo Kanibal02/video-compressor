@@ -137,6 +137,8 @@ pub struct Editor {
     muted: bool,
     notice: Option<(String, Instant)>,
     confirm: Option<MessageDialog>,
+    /// The question came from closing the window, which goes on once it is answered.
+    quitting: bool,
     /// A text field had the keyboard, or a popup was open, last frame: Esc belongs to them.
     typing: bool,
     popup: bool,
@@ -192,6 +194,7 @@ impl Editor {
             muted,
             notice: None,
             confirm: None,
+            quitting: false,
             typing: false,
             popup: false,
             focus_text: false,
@@ -392,6 +395,18 @@ impl Editor {
         }
     }
 
+    /// The window is being closed: true when that has to wait for the question about unsaved
+    /// changes.
+    pub fn asks_before_quit(&mut self) -> bool {
+        self.quitting = self.dirty() && self.cancel().is_none();
+        self.quitting
+    }
+
+    /// Closing the editor closes the window, too.
+    pub fn quitting(&self) -> bool {
+        self.quitting
+    }
+
     fn cancel(&mut self) -> Option<Outcome> {
         if !self.dirty() {
             return Some(Outcome::Close);
@@ -490,7 +505,12 @@ impl Editor {
     /// Draws the editor over all of `ui`. `blocked`: a dialog of the app is open.
     pub fn show(&mut self, ui: &mut egui::Ui, blocked: bool) -> Option<Outcome> {
         let ctx = ui.ctx().clone();
-        let busy = if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        // The wheel zooms the picture over several frames: one step as well.
+        let busy = if ui.input(|i| {
+            i.pointer.any_down()
+                || i.pointer.any_released()
+                || i.smooth_scroll_delta() != Vec2::ZERO
+        }) {
             Busy::Pointer
         } else if ctx.egui_wants_keyboard_input() {
             Busy::Typing
@@ -503,7 +523,7 @@ impl Editor {
         if let Some(d) = &self.confirm {
             match message_dialog(&ctx, egui::Id::unique("editor question"), d) {
                 Some(DialogButton::Yes) => out = Some(Outcome::Close),
-                Some(_) => self.confirm = None,
+                Some(_) => (self.confirm, self.quitting) = (None, false),
                 None => {}
             }
         } else if !blocked {

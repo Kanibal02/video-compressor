@@ -188,6 +188,15 @@ pub fn editor_script(real: bool) -> Vec<Step> {
         expect("view.editor", "true"),
     ]);
 
+    // So does closing the window.
+    s.extend([
+        Step::Do(Cmd::RequestClose),
+        wait(0.5),
+        expect("editor.question", "true"),
+    ]);
+    s.extend(click("dialog:No"));
+    s.push(expect("view.editor", "true"));
+
     s.extend(click("ed:Done"));
     s.extend([
         wait(0.5),
@@ -223,6 +232,18 @@ pub fn editor_script(real: bool) -> Vec<Step> {
     ]);
     s.extend(key(Key::Escape));
     s.push(expect("view.editor", "false"));
+    if !real {
+        // Closing with changes, answered with Yes, closes the window.
+        s.extend(double_click("row0"));
+        s.extend(click("ed:Reset all"));
+        s.extend([Step::Do(Cmd::RequestClose), wait(0.5)]);
+        s.extend(click("dialog:Yes"));
+        s.extend([
+            wait(5.0),
+            Step::Do(Cmd::Fail("the window did not close".into())),
+        ]);
+        return s;
+    }
     if real {
         s.extend(click("btn:Compress"));
         s.extend([

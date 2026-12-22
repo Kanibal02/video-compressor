@@ -938,6 +938,10 @@ impl App {
                         "Compression is running. Stop and quit?",
                     )));
             }
+        } else if !self.quit_confirmed && self.editor.as_mut().is_some_and(|e| e.asks_before_quit())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.show_window(frame, false);
         }
     }
 
@@ -953,6 +957,7 @@ impl App {
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| editor.show(ui, blocked))
             .inner;
+        let quitting = editor.quitting();
         let (volume, muted) = editor.sound();
         if before != (volume, muted) {
             self.ui_state.set_preview_sound(volume, muted);
@@ -960,7 +965,7 @@ impl App {
         }
         match outcome {
             None => return,
-            Some(Outcome::Close) => {}
+            Some(Outcome::Close) => self.close_requested |= quitting,
             Some(Outcome::Store(id, trim, edit)) => {
                 if !self.backend.set_edit(id, trim, edit) {
                     // The editor stays open: what was done in it isn't lost.
