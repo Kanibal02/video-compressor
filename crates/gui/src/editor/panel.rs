@@ -291,6 +291,7 @@ impl Editor {
             if button(ui, label, "Zoom into a part of the picture") {
                 self.player.pause();
                 if !on {
+                    self.fresh(Item::Zoom);
                     self.doc.add_zoom(t, &self.info);
                     // On to where it has zoomed in: at its very start nothing shows yet.
                     self.seek(t + self.doc.edit.zoom_ease_in, Seek::Exact);
@@ -302,6 +303,7 @@ impl Editor {
             self.player.pause();
             self.focus_text = matches!(kind, OverlayKind::Text { .. });
             let id = self.doc.add_overlay(kind, t, &self.info);
+            self.fresh(Item::Overlay(id));
             self.selection.select(Some(Item::Overlay(id)));
         }
 

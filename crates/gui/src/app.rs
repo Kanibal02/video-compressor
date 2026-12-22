@@ -973,6 +973,7 @@ impl App {
                     )));
                     return;
                 }
+                self.status = "The changes are kept. Press Compress to make the video.".into();
             }
         }
         self.editor = None;
