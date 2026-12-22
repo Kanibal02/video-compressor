@@ -406,7 +406,7 @@ impl Frame<'_> {
     /// of a zoomed video either shows the whole frame or stands still, which needs only
     /// `crop` and `scale`; the filters that can move the picture smoothly are far slower.
     fn views(&self, seg: Span) -> Vec<(u64, u64, View)> {
-        let total = ((seg.len() * self.fps).round() as u64).max(1);
+        let total = frame_count(&[seg], self.fps);
         let zoom = &self.edit.zoom;
         // The first frame at or after a source time, with the tolerance of `span_enable`.
         let frame = |t: f64| ((t - seg.start - LEAD) * self.fps).ceil().max(0.0) as u64;
@@ -593,11 +593,11 @@ impl Frame<'_> {
         // a constant rate from time 0. It only takes 8-bit frames.
         let clock = format!("((in-1)/({}))", self.rate);
         let z = self.zoom_expr(sub, &clock);
-        // The last term undoes the filter's own offset, which moved the picture by zoom - 1
-        // pixels up and left (measured on a test pattern).
+        // The last term: the filter puts pixel corners where centres belong, which moves the
+        // picture by (1 - size) / 2 source pixels (measured on a ramp: right to 0.1 pixel).
         let edge = |full: &str, pick: fn(&ZoomKey) -> f64, far: bool| {
             format!(
-                "'st(0,1/clip({z},1,{MAX_ZOOM}));{full}*(clip({}-ld(0)/2,0,1-ld(0)){})-(1-ld(0))'",
+                "'st(0,1/clip({z},1,{MAX_ZOOM}));{full}*(clip({}-ld(0)/2,0,1-ld(0)){})-(1-ld(0))/2'",
                 self.zoom_keys(sub, &clock, pick),
                 if far { "+ld(0)" } else { "" }
             )
@@ -956,9 +956,10 @@ pub(crate) fn build_edit_commands(
             video.push_str(&base);
             if n > 1 {
                 // As many frames as fit the part's length, to the nearest: `fps` can add
-                // one at the end, which would push everything after the join back.
-                let end = (seg.len() - 0.5 / frame_rate(plan, info)).max(0.0);
-                let _ = write!(video, ",trim=end={}", fmt_fixed(end, 6));
+                // one at the end, which would push everything after the join back. Counted
+                // in frames: a time half a frame before the end rounded the wrong way at
+                // some rates (30 fps), which lost the part's last frame.
+                let _ = write!(video, ",trim=end_frame={}", frame_count(&[seg], frame.fps));
             }
             if edit.has_effects() {
                 frame.effects(&mut video, seg, &format!("s{k}"));
@@ -1049,7 +1050,7 @@ pub(crate) fn build_edit_commands(
         let _ = write!(
             g,
             ";[joined]fps={rate},tpad=stop=-1:stop_mode=clone,trim=end_frame={}[vout]",
-            frame_count(segs, frame_rate(plan, info))
+            frame_count(segs, frame.fps)
         );
         g
     };
@@ -1171,5 +1172,199 @@ mod tests {
         let mut chain = String::new();
         frame.effects(&mut chain, Span::new(2.0, 5.0), "s0");
         assert_eq!(chain, ",format=yuv420p");
+    }
+
+    fn frame(edit: &Edit) -> Frame<'_> {
+        Frame {
+            edit,
+            work: (1920, 1080),
+            out: (1920, 1080),
+            fmt: "yuv420p",
+            ten: false,
+            rate: "60/1",
+            white: 1.0,
+            fps: 60.0,
+            vulkan: true,
+            gpu_zooms: Cell::new(0),
+            fonts: Fonts::load(edit),
+        }
+    }
+
+    fn overlay(kind: OverlayKind) -> Overlay {
+        Overlay {
+            id: 1,
+            kind,
+            span: Span::new(1.0, 8.0),
+            w: 0.5,
+            h: 0.5,
+            keys: vec![PosKey {
+                t: 0.0,
+                x: 0.5,
+                y: 0.5,
+            }],
+            opacity: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+        }
+    }
+
+    const BLUR: OverlayKind = OverlayKind::Blur {
+        shape: BlurShape::Rect,
+        strength: 0.5,
+    };
+
+    #[test]
+    fn fades_go_on_after_a_join() {
+        let mut o = overlay(BLUR);
+        let part = Span::new(2.0, 9.0);
+        assert_eq!(opacity_expr(&o, part, "t"), None);
+        o.opacity = 0.5;
+        assert_eq!(opacity_expr(&o, part, "t").unwrap(), "0.500000");
+        // The part begins 1 s into a fade of 3 s.
+        (o.fade_in, o.fade_out) = (3.0, 2.0);
+        assert_eq!(
+            opacity_expr(&o, part, "t").unwrap(),
+            "0.500000*clip(min((t-(-1.000000))/3.000000,(6.000000-t)/2.000000),0,1)"
+        );
+        // In the middle neither fade is running.
+        assert_eq!(
+            opacity_expr(&o, Span::new(4.0, 6.0), "t").unwrap(),
+            "0.500000"
+        );
+    }
+
+    #[test]
+    fn only_a_see_through_blur_is_mixed_again() {
+        let chain = |o: Overlay| {
+            let edit = Edit {
+                overlays: vec![o],
+                ..Edit::default()
+            };
+            let mut chain = String::new();
+            frame(&edit).effects(&mut chain, Span::new(0.0, 10.0), "s0");
+            chain
+        };
+        // As in the first version of the editor.
+        assert_eq!(
+            chain(overlay(BLUR)),
+            ",format=yuv420p,split[s0b0m][s0b0c];[s0b0c]crop=960:540:'2*round(240.000000)+0':\
+             '2*round(135.000000)+0',gblur=sigma=23.760:steps=3:\
+             enable='gte(t,0.999500)*lt(t,7.999500)'[s0b0p];[s0b0m][s0b0p]overlay=\
+             x='2*round(240.000000)':y='2*round(135.000000)':format=yuv420:\
+             enable='gte(t,0.999500)*lt(t,7.999500)',format=yuv420p"
+        );
+        let mut o = overlay(BLUR);
+        o.opacity = 0.5;
+        assert!(chain(o.clone()).contains("trim=end_frame=1,scale=16:16"));
+        o.fade_in = 1.0;
+        let faded = chain(o);
+        assert!(!faded.contains("trim=end_frame"), "{faded}");
+        assert!(faded.contains("[s0b0s][s0b0r][s0b0l]maskedmerge[s0b0p]"));
+    }
+
+    #[test]
+    fn a_missing_font_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("it's: a font.otf".replace(':', ""));
+        let bad = dir.path().join("bad.ttf");
+        std::fs::write(&good, b"OTTO and so on").unwrap();
+        std::fs::write(&bad, b"<html>").unwrap();
+        let text = |regular: &PathBuf, face: Option<&PathBuf>, bold| {
+            overlay(OverlayKind::Text {
+                text: "a".into(),
+                size: 0.1,
+                color: [0; 3],
+                bold,
+                background: false,
+                font: Some(crate::edit::TextFont {
+                    family: "F".into(),
+                    regular: regular.clone(),
+                    bold: face.cloned(),
+                }),
+            })
+        };
+        let gone = dir.path().join("gone.ttf");
+        let edit = Edit {
+            overlays: vec![
+                text(&good, None, true),
+                text(&good, Some(&bad), true),
+                text(&gone, None, false),
+            ],
+            ..Edit::default()
+        };
+        let f = frame(&edit);
+        assert_eq!(f.fonts.name(0).as_deref(), Some("font0"));
+        assert_eq!(f.fonts.name(1).as_deref(), Some("font0"));
+        assert_ne!(f.fonts.name(2).as_deref(), Some("font0"));
+        let mut chain = String::new();
+        f.effects(&mut chain, Span::new(0.0, 5.0), "s0");
+        assert!(chain.contains("drawtext=fontfile=font0:textfile=text0.txt"));
+        assert!(!chain.contains("a font"), "{chain}");
+    }
+
+    #[test]
+    fn the_zoom_is_split_where_it_moves() {
+        let key = |t, zoom| ZoomKey {
+            t,
+            zoom,
+            x: 0.5,
+            y: 0.5,
+        };
+        let mut edit = Edit {
+            zoom: vec![key(0.0, 2.0)],
+            zoom_span: Some(Span::new(2.0, 8.0)),
+            zoom_ease_in: 1.0,
+            ..Edit::default()
+        };
+        let full = View::Still((0.0, 0.0, 1.0));
+        let half = View::Still((0.25, 0.25, 0.5));
+        let views = |e: &Edit, a, b| frame(e).views(Span::new(a, b));
+        assert_eq!(
+            views(&edit, 0.0, 10.0),
+            [
+                (0, 120, full),
+                (120, 180, View::Moving),
+                (180, 480, half),
+                (480, 600, full)
+            ]
+        );
+        assert_eq!(views(&edit, 4.0, 6.0), [(0, 120, half)]);
+        // A part the zoom doesn't reach needs no filter and no larger work size.
+        let mut chain = String::new();
+        frame(&edit).effects(&mut chain, Span::new(8.0, 10.0), "s0");
+        assert_eq!(chain, ",format=yuv420p");
+        assert_eq!(max_zoom(&edit, &[Span::new(0.0, 2.0)]), 1.0);
+        assert_eq!(max_zoom(&edit, &[Span::new(0.0, 3.0)]), 2.0);
+        // A long move goes to the GPU, unless that isn't allowed.
+        edit.zoom.push(key(10.0, 3.0));
+        edit.zoom_span = None;
+        for vulkan in [true, false] {
+            let mut f = frame(&edit);
+            f.vulkan = vulkan;
+            let mut chain = String::new();
+            f.effects(&mut chain, Span::new(0.0, 10.0), "s0");
+            assert_eq!(chain.contains(",libplacebo="), vulkan);
+            assert_eq!(chain.contains(",perspective="), !vulkan);
+        }
+    }
+
+    #[test]
+    fn a_still_zoom_lands_within_a_pixel() {
+        for (pos, size, full, out) in [
+            (0.0, 0.5, 1920, 1920),
+            (0.123, 0.37, 3840, 3840),
+            (0.63, 0.37, 2160, 1080),
+            (0.875, 0.125, 1366, 1280),
+            (0.3337, 0.6, 1081, 720),
+        ] {
+            let a = still_axis(pos, size, full, out);
+            assert!(a.from + a.len <= full && a.skip + out <= a.scaled, "{a:?}");
+            assert!([a.from, a.scaled, a.skip].iter().all(|v| v % 2 == 0));
+            let k = f64::from(a.scaled) / f64::from(a.len);
+            for (edge, at) in [(pos, a.skip), (pos + size, a.skip + out)] {
+                let x = (edge * f64::from(full) - f64::from(a.from)) * k;
+                assert!((x - f64::from(at)).abs() <= 1.0, "{a:?} {x} {at}");
+            }
+        }
     }
 }

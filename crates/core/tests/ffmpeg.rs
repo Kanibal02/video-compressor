@@ -616,3 +616,93 @@ fn edits_of_a_late_start_and_longer_sound() {
     // From the keyframe at 1 s.
     assert!((d - (info.duration - 1.0)).abs() < 0.1, "{d}");
 }
+
+/// A blur over fine stripes takes away exactly as much contrast as its opacity says, also
+/// where a cut removes the middle of a fade.
+#[test]
+fn a_fade_continues_after_a_cut() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = tmp.path().join("stripes.mp4");
+    let status = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=black:s=320x240:r=30:d=6,format=yuv420p,geq=lum='if(mod(floor(X/4),2),235,16)':cb=128:cr=128")
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "4"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_mode: TargetMode::Quality,
+        cq: 4,
+        speed: 1,
+        ..Default::default()
+    };
+    let blur = Overlay {
+        id: 1,
+        kind: OverlayKind::Blur {
+            shape: BlurShape::Rect,
+            strength: 1.0,
+        },
+        span: Span::new(1.0, 6.0),
+        w: 1.0,
+        h: 1.0,
+        keys: vec![PosKey {
+            t: 0.0,
+            x: 0.5,
+            y: 0.5,
+        }],
+        opacity: 0.8,
+        fade_in: 4.0,
+        fade_out: 0.0,
+    };
+    let edit = Edit {
+        cuts: vec![Span::new(2.0, 4.0)],
+        overlays: vec![blur.clone()],
+        ..Default::default()
+    };
+    let plan = make_edit_plan(&info, &s, None, Trim::NONE, &edit);
+    let out = tmp.path().join("faded.mp4").to_string_lossy().into_owned();
+    let calib = Calibration::new();
+    let r = encode_edit(
+        &info,
+        &plan,
+        &s,
+        &out,
+        Trim::NONE,
+        &edit,
+        &calib,
+        None,
+        None,
+    )
+    .unwrap();
+    let luma = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i", &r.output])
+        .args(["-vf", "crop=160:2:80:120,extractplanes=y"])
+        .args(["-f", "rawvideo", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let frames = luma.as_chunks::<320>().0;
+    assert_eq!(frames.len(), 120);
+    for (frame, t) in [
+        (15, 0.5),
+        (45, 1.5),
+        (59, 59.0 / 30.0),
+        (60, 4.0),
+        (75, 4.5),
+        (105, 5.5),
+    ] {
+        let (lo, hi) = (frames[frame].iter().min(), frames[frame].iter().max());
+        let contrast = f64::from(hi.unwrap() - lo.unwrap()) / 219.0;
+        let want = blur.opacity_at(t);
+        assert!(
+            (1.0 - contrast - want).abs() < 0.04,
+            "frame {frame}: {contrast}, opacity {want}"
+        );
+    }
+}
