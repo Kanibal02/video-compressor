@@ -8,8 +8,8 @@
 //! everything else exactly (see "Deliberate deviations" in `tests/fixtures/README.md`):
 //! [`deviate_nvenc_rate_args`] for the NVENC `-maxrate`/`-bufsize` values,
 //! [`deviate_output_path`] for in-run name de-duplication, [`deviate_new_defaults`] for
-//! two changed settings defaults and [`deviate_turbo_hevc_nvenc`] for Turbo's hevc_nvenc
-//! preset.
+//! two changed settings defaults, [`deviate_turbo_hevc_nvenc`] for Turbo's hevc_nvenc
+//! preset and [`deviate_cuda_scaler`] for the GPU scaler's filter numbers.
 //!
 //! Each test walks every case of one fixture file and collects all mismatches before failing,
 //! so a single run shows the full picture. Floats are compared with a relative and absolute
@@ -257,6 +257,7 @@ fn commands_match_python() {
         {
             for cmd in &mut want {
                 deviate_nvenc_rate_args(cmd, plan.duration, s.turbo);
+                deviate_cuda_scaler(cmd);
                 if s.turbo {
                     deviate_turbo_hevc_nvenc(cmd);
                 }
@@ -332,6 +333,17 @@ fn deviate_turbo_hevc_nvenc(cmd: &mut Vec<String>) {
     }
     if let Some(i) = cmd.iter().position(|a| a == "-spatial-aq") {
         cmd.drain(i..(i + 2).min(cmd.len()));
+    }
+}
+
+/// Deliberate deviation 5. Python sent `scale_cuda` interp_algo 2 for Bicubic and 1 for
+/// Bilinear, which ffmpeg reads as bilinear and nearest neighbour; now 3 and 2.
+fn deviate_cuda_scaler(cmd: &mut [String]) {
+    for a in cmd.iter_mut().filter(|a| a.contains("scale_cuda=")) {
+        // 2 first, so a corrected 1 isn't moved twice.
+        *a = a
+            .replace("interp_algo=2", "interp_algo=3")
+            .replace("interp_algo=1", "interp_algo=2");
     }
 }
 

@@ -62,6 +62,10 @@ and compare everything else exactly.
    output size within 0.5% of before. p1 with spatial AQ left on would be 1-3 VMAF worse than the
    old Turbo, so the two changes go together. Turbo on H.264, AV1 and non-NVENC encoders is
    unchanged, and so is every command without Turbo.
+5. **GPU scaler numbers** (`deviate_cuda_scaler`). Python passed `scale_cuda` `interp_algo=2` for
+   Bicubic and `1` for Bilinear, but ffmpeg numbers them 1 nearest, 2 bilinear, 3 bicubic,
+   4 lanczos, so both settings got a worse filter than their name says. Now 3 and 2. Lanczos, the
+   default, was right.
 
 The size aiming itself (bitrate requested from the encoder, calibration, retries) lives in
 `encode` and is not covered by the fixtures: `make_plan` and the plan's nominal `video_kbps` are

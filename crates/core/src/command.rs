@@ -102,11 +102,13 @@ pub(crate) fn use_gpu_decode(info: &MediaInfo, s: &Settings, enc: &EncoderSpec) 
     }
 }
 
+/// `scale_cuda`'s `interp_algo` numbers (1 is nearest neighbour). Until 2.1.0 Bicubic was sent
+/// as 2 and Bilinear as 1, as in the Python version, so each got the next worse filter.
 fn cuda_interp_algo(scaler: Scaler) -> u32 {
     match scaler {
         Scaler::Lanczos => 4,
-        Scaler::Bicubic => 2,
-        Scaler::Bilinear => 1,
+        Scaler::Bicubic => 3,
+        Scaler::Bilinear => 2,
     }
 }
 
