@@ -56,7 +56,7 @@ Right-click a file for more: **Copy output file** (then paste it straight into D
 Ctrl+V), show or play the output or the original, set or clear a trim, compress it again, or
 remove it from the list.
 
-**Cut and edit**: double-click a file (or right-click → *Cut / edit...*) to open the
+**Cut and edit**: click **Edit** in a file's row (or double-click it) to open the
 [cut editor](#the-cut-editor). To type a start and an end instead, right-click → *Set trim...*;
 times are written as `75`, `1:15` or `0:01:15.5`.
 
@@ -87,10 +87,13 @@ back to the queue, where **Compress** makes the file. The original is never chan
   - *Cut only* copies the video without compressing it again: very fast, no quality loss. Such a
     copy can only start at a keyframe, so each part may start a little earlier than you set it; the
     editor marks where. The file is saved as `name_cut`. Not available together with effects.
-- **Effects**: blur (box or circle), text, and zoom. Drag them on the picture to place them. With
-  *Keyframes* on, moving one at different times makes it travel between those places in a straight
-  line. Effects are drawn on the CPU, so these videos take longer to compress, most of all with a
-  zoom at 4K.
+- **Effects**: blur (box or circle), text in any installed font, and zoom. Drag them on the
+  picture to place them. Each one is a bar under the timeline: drag its ends to change when it
+  shows, its middle to move it, and the dots in its corners to fade it in and out. Blur and text
+  can also be see-through. With *Keyframes* on, moving an effect at different times makes it
+  travel between those places in a straight line. Videos with effects take longer to compress,
+  most of all with a moving zoom at 4K.
+- **Timeline size**: drag the grip above it. *+* and *-* or the mouse wheel zoom in on a part.
 
 | Key | Does |
 |---|---|
@@ -100,6 +103,8 @@ back to the queue, where **Compress** makes the file. The original is never chan
 | I / O | Set IN / OUT |
 | X | Start a cut-out, then end it |
 | Delete | Remove the selected cut, effect or key |
+| S | Split the selected effect at the playhead |
+| Ctrl+D, Ctrl+C / Ctrl+V | Duplicate, copy and paste an effect |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Mouse wheel on the timeline | Zoom the timeline |
 
@@ -248,9 +253,9 @@ the installer get a *Download* button that opens the release page instead.
 
 - **A cut editor** with a preview, sound and a timeline: set a start and an end, cut pieces out of
   the middle and have the rest joined, save without quality loss (*Cut only*) or compressed. It
-  also has simple effects: blur, text and zoom, each with optional keyframes. See
+  also has simple effects: blur, text and zoom, with fades and optional keyframes. See
   [The cut editor](#the-cut-editor).
-- **Double-clicking a file** in the queue opens the editor. Typing a trim is now in the right-click
+- **An Edit button** in every row of the queue, and double-clicking a file, open the editor. Typing a trim is now in the right-click
   menu. Finished files still open their result in Explorer.
 - **The Bicubic and Bilinear scalers do what they say on NVIDIA cards.** Bicubic was really
   bilinear, and Bilinear was nearest neighbour, the roughest one. Lanczos, the default, was right.
