@@ -3644,6 +3644,7 @@ version = "2.1.0"
 dependencies = [
  "log",
  "vidcomp-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
