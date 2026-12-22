@@ -149,7 +149,13 @@ pub struct Editor {
 
 impl Editor {
     /// `None` when the job can't be edited (not analysed, or being compressed).
-    pub fn open(ctx: &egui::Context, job: &JobView) -> Option<Self> {
+    /// `volume` and `muted` as last used (`None`: the player's default).
+    pub fn open(
+        ctx: &egui::Context,
+        job: &JobView,
+        volume: Option<f32>,
+        muted: bool,
+    ) -> Option<Self> {
         let info = Arc::clone(job.info.as_ref()?);
         if !job.can_trim() {
             return None;
@@ -165,12 +171,8 @@ impl Editor {
             Arc::new(move || c.request_repaint()),
         );
         player.seek(doc.start, Seek::Exact);
-        // Never a sound from a test run.
-        let muted = crate::platform::is_dry_run();
-        let volume = player.volume();
-        if muted {
-            player.set_volume(0.0);
-        }
+        let volume = volume.unwrap_or_else(|| player.volume());
+        player.set_volume(if muted { 0.0 } else { volume });
         log::info!("editor: opened");
         Some(Self {
             id: job.id,
@@ -196,6 +198,11 @@ impl Editor {
             resume: false,
             playing_parts: Vec::new(),
         })
+    }
+
+    /// The volume slider and the mute button, to be remembered.
+    pub fn sound(&self) -> (f32, bool) {
+        (self.volume, self.muted)
     }
 
     fn now(&self) -> f64 {
@@ -830,6 +837,7 @@ impl Editor {
                     .show_value(false)
                     .trailing_fill(true),
             );
+            crate::probe_ui!(ui, r, "ed_volume");
             if r.changed() {
                 self.muted = false;
             }
@@ -862,6 +870,7 @@ impl Editor {
             "pending" => self.pending.is_some().into(),
             "question" => self.confirm.is_some().into(),
             "playing" => self.player.is_playing().into(),
+            "volume" => ((f64::from(self.player.volume()) * 100.0).round() / 100.0).into(),
             "preview" => (self.player.frame().is_some() && self.player.error().is_none()).into(),
             _ => serde_json::Value::Null,
         }

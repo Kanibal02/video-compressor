@@ -11,6 +11,9 @@ use vidcomp_core::Config;
 pub mod keys {
     pub const PLAY_SOUND: &str = "play_sound";
     pub const OPEN_FOLDER: &str = "open_folder_when_done";
+    /// The cut editor's preview volume (0 to 1), and whether it is muted.
+    pub const PREVIEW_VOLUME: &str = "preview_volume";
+    pub const PREVIEW_MUTED: &str = "preview_muted";
     pub const LAST_DIR: &str = "last_dir";
     pub const WINDOW: &str = "window";
     pub const SETTINGS_WIDTH: &str = "settings_width";
@@ -74,6 +77,24 @@ impl UiState {
 
     pub fn open_folder_when_done(&self) -> bool {
         self.bool(keys::OPEN_FOLDER, false)
+    }
+
+    /// The preview's volume as last set; `None` leaves the player's own default (half).
+    pub fn preview_volume(&self) -> Option<f32> {
+        let v = self.map.get(keys::PREVIEW_VOLUME)?.as_f64()?;
+        (0.0..=1.0).contains(&v).then_some(v as f32)
+    }
+
+    pub fn preview_muted(&self) -> bool {
+        self.bool(keys::PREVIEW_MUTED, false)
+    }
+
+    pub fn set_preview_sound(&mut self, volume: f32, muted: bool) {
+        self.map.insert(
+            keys::PREVIEW_VOLUME.into(),
+            json!((f64::from(volume) * 100.0).round() / 100.0),
+        );
+        self.set_bool(keys::PREVIEW_MUTED, muted);
     }
 
     /// Width of the settings panel in points.
@@ -363,6 +384,12 @@ mod tests {
         assert_eq!(ui.settings_width(), Some(512.3));
         assert!(ui.play_sound());
         ui.set_bool(keys::PLAY_SOUND, false);
+        assert_eq!((ui.preview_volume(), ui.preview_muted()), (None, false));
+        ui.set_preview_sound(0.3, true);
+        assert_eq!((ui.preview_volume(), ui.preview_muted()), (Some(0.3), true));
+        // A hand-edited file never makes it louder than full.
+        ui.map.insert(keys::PREVIEW_VOLUME.into(), json!(9));
+        assert_eq!(ui.preview_volume(), None);
         assert!(!ui.play_sound());
     }
 }

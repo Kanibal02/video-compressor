@@ -78,6 +78,21 @@ pub fn editor_script(real: bool) -> Vec<Step> {
         s.push(expect("editor.preview", "true"));
     }
     s.extend(shot("ed_open"));
+    // The volume the player was given (test runs never open the sound device).
+    s.push(expect("editor.volume", "0.5"));
+    s.extend(click("ed:Sound"));
+    s.push(expect("editor.volume", "0.0"));
+    s.extend(click("ed:Muted"));
+    s.push(expect("editor.volume", "0.5"));
+    s.extend([
+        Step::ButtonAt("ed_volume", 0.0, true),
+        wait(0.1),
+        Step::ButtonAt("ed_volume", 0.0, false),
+        wait(0.1),
+        expect("editor.volume", "0.0"),
+        expect("ui.preview_volume", "0.0"),
+        expect("ui.preview_muted", "false"),
+    ]);
 
     // The queue's keys are off: Ctrl+A and Delete must not touch the rows.
     s.extend([Step::KeyTap(Key::A, CTRL), wait(0.1)]);
@@ -195,6 +210,8 @@ pub fn editor_script(real: bool) -> Vec<Step> {
         wait(0.5),
         expect("editor.cuts", "2"),
         expect("editor.overlays", "2"),
+        // Remembered from before.
+        expect("editor.volume", "0.0"),
     ]);
     s.extend(key(Key::Escape));
     s.push(expect("view.editor", "false"));
