@@ -86,11 +86,16 @@ back to the queue, where **Compress** makes the file. The original is never chan
   - *Cut + compress* cuts exactly to the frame and compresses to your target size.
   - *Cut only* copies the video without compressing it again: very fast, no quality loss. Such a
     copy can only start at a keyframe, so each part may start a little earlier than you set it; the
-    editor marks where. The file is saved as `name_cut`. Not available together with effects.
+    editor marks where. The file is saved as `name_cut`.
+  - *Keep quality* takes the place of *Cut only* once there are effects: they can't be added
+    without encoding again, so the video is encoded at such high quality that the loss isn't
+    visible, at its original size and framerate and without a size target. The file can get as
+    large as the original or larger, and is saved as `name_edit`.
 - **Effects**: blur (box or circle), text in any installed font, and zoom. Drag them on the
   picture to place them. Each one is a bar under the timeline: drag its ends to change when it
   shows, its middle to move it, and the dots in its corners to fade it in and out. Blur and text
-  can also be see-through. With *Keyframes* on, moving an effect at different times makes it
+  can also be see-through; a blur has soft edges, a text an outline and a shadow, all
+  adjustable. With *Keyframes* on, moving an effect at different times makes it
   travel between those places in a straight line. Videos with effects take longer to compress,
   most of all with a moving zoom at 4K.
 - **Timeline size**: drag the grip above it. *+* and *-* or the mouse wheel zoom in on a part.
