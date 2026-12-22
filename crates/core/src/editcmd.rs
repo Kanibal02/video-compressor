@@ -81,11 +81,11 @@ pub(crate) fn effective_settings(
         s.cq = keep_quality_cq(enc);
         s.res_mode = ResMode::Source;
         s.fps_mode = FpsMode::Source;
-        s.ten_bit |= info.bit_depth > 8;
         // HDR needs 10 bits all the way.
         if enc.ten_bit && !zoom_moves(edit) {
             s.tonemap_hdr = false;
         }
+        s.ten_bit |= info.bit_depth > 8 && !(info.hdr && s.tonemap_hdr);
         // Every track, like "Cut only".
         s.audio_mode = AudioMode::All;
         s.audio_mono = false;
@@ -113,10 +113,10 @@ fn zoom_moves(edit: &Edit) -> bool {
     edit.zoom.iter().any(|k| k.zoom > 1.0) && (eases || !edit.zoom.windows(2).all(same))
 }
 
-/// `Settings::cq` that looks like the source: VMAF 97 to 99 against it on a 1080p60 screen
-/// recording (10 Mbps) and a phone's 4K60 clip (61 Mbps), with files of 1.0 to 1.6 times and
-/// 0.8 to 1.3 times the source's bitrate. Intel and AMD are guesses, there was no such GPU
-/// to measure.
+/// `Settings::cq` that looks like the source. With a blur and a text drawn, against the same
+/// without loss: a 1080p60 screen recording (10 Mbps) came out at VMAF 97.6 to 98.3 and 1.1
+/// to 1.7 times its bitrate, a phone's 4K60 clip (61 Mbps) at 99.4 to 99.8 and 0.8 to 1.2
+/// times. Intel and AMD are guesses, there was no such GPU to measure.
 fn keep_quality_cq(enc: &EncoderSpec) -> i64 {
     match (enc.family, enc.codec) {
         (Family::Nvenc, Codec::H264) => 25,
@@ -598,7 +598,7 @@ impl Frame<'_> {
                 chain,
                 ";movie={}{}[{tag}k];[{tag}p][{tag}k]alphamerge[{tag}q]",
                 mask_name(index),
-                self.fade(o, seg, tag, "lutyuv", |v| format!("y=val*{}", num(v))),
+                self.fade(o, seg, tag, true, "lutyuv", |v| format!("y=val*{}", num(v))),
             );
             patch = format!("{tag}q");
         }
@@ -610,22 +610,29 @@ impl Frame<'_> {
     }
 
     /// Filters that make a picture of one frame fade like `o` does during `seg`: nothing
-    /// when it doesn't, else a frame for each of the video's, with a list of commands that
-    /// tells `filter` the opacity from frame to frame. `option` writes it as the filter's
-    /// option, `name=value`.
+    /// when it doesn't and is `still`, else a frame for each of the video's, with a list of
+    /// commands that tells `filter` the opacity from frame to frame. `option` writes it as
+    /// the filter's option, `name=value`.
     fn fade(
         &self,
         o: &Overlay,
         seg: Span,
         tag: &str,
+        still: bool,
         filter: &str,
         option: impl Fn(f64) -> String,
     ) -> String {
+        let frames = frame_count(&[seg], self.fps);
+        let repeat = format!(
+            ",settb=AVTB,loop=loop={}:size=1,setpts='max(0,N-0.5)/({})/TB'",
+            frames - 1,
+            self.rate
+        );
+        let repeat_if_moving = || if still { String::new() } else { repeat.clone() };
         if !fades(o) {
             // Already in the picture.
-            return String::new();
+            return repeat_if_moving();
         }
-        let frames = frame_count(&[seg], self.fps);
         let last = (o.span.end - 1e-6).max(o.span.start);
         let level = |n: u64| {
             let t = seg.start + n as f64 / self.fps;
@@ -645,16 +652,10 @@ impl Frame<'_> {
             }
         }
         if commands.is_empty() {
-            return format!(",{filter}={}", option(first));
+            return format!("{},{filter}={}", repeat_if_moving(), option(first));
         }
         let name = format!("fade_{tag}.txt");
-        let filters = format!(
-            ",settb=AVTB,loop=loop={}:size=1,setpts='max(0,N-0.5)/({})/TB',\
-             sendcmd=f={name},{filter}@{tag}={}",
-            frames - 1,
-            self.rate,
-            option(first)
-        );
+        let filters = format!("{repeat},sendcmd=f={name},{filter}@{tag}={}", option(first));
         self.levels.borrow_mut().push((name, commands.into_bytes()));
         filters
     }
@@ -962,31 +963,48 @@ impl Frame<'_> {
         if text.trim().is_empty() {
             return;
         }
-        let pos = |pick: fn(&crate::edit::PosKey) -> f64| {
+        let pos_at = |pick: fn(&crate::edit::PosKey) -> f64, clock: &str| {
             let keys: Vec<(f64, f64)> = o.keys.iter().map(|k| (k.t, pick(k))).collect();
-            keyed_expr(&keys, seg.start - LEAD, seg.len(), "t")
+            keyed_expr(&keys, seg.start - LEAD, seg.len(), clock)
         };
+        let pos = |pick| pos_at(pick, "t");
         let on = span_enable(o.span, seg.start);
         if let Some(pic) = self.pics.iter().find(|p| p.index == index) {
             let tag = format!("{tag}t{index}");
-            // Drawn for the first key's place, moved from there.
+            // Drawn for the first key's place, moved from there by whole pixels. `overlay`
+            // only goes by two, so where it moves the odd one is made up for by cutting the
+            // picture's empty margin. Both go by whole frames: they have to round alike.
+            let rate = self.rate;
+            let (clock, cut_clock) = (
+                format!("(round(t*({rate}))/({rate}))"),
+                format!("(n/({rate}))"),
+            );
             let (x0, y0) = first_key(o);
+            let axis = |pick: fn(&crate::edit::PosKey) -> f64, first: f64, base: i64, full: u32| {
+                let by = |clock: &str| {
+                    let at = pos_at(pick, clock);
+                    (at != num(first)).then(|| format!("round({full}*({at}-{}))", num(first)))
+                };
+                match (by(&clock), by(&cut_clock)) {
+                    (Some(by), Some(cut)) => (
+                        format!("{base}+2*floor({by}/2)"),
+                        format!("2-({cut}-2*floor({cut}/2))"),
+                    ),
+                    _ => (base.to_string(), "2".to_string()),
+                }
+            };
+            let (x, cut_x) = axis(|k| k.x, x0, pic.x + 2, self.out.0);
+            let (y, cut_y) = axis(|k| k.y, y0, pic.y + 2, self.out.1);
+            let still = cut_x == "2" && cut_y == "2";
+            let picture = self.fade(o, seg, &tag, still, "colorchannelmixer", |v| {
+                format!("aa={}", num(v))
+            });
             let ofmt = if self.ten { "yuv420p10" } else { "yuv420" };
             let _ = write!(
                 chain,
-                "[{tag}m];movie={}{}[{tag}p];[{tag}m][{tag}p]overlay=\
-                 x='{}+round(W*({}-{}))':y='{}+round(H*({}-{}))':format={ofmt}:{on}",
+                "[{tag}m];movie={}{picture},crop=iw-2:ih-2:'{cut_x}':'{cut_y}'[{tag}p];\
+                 [{tag}m][{tag}p]overlay=x='{x}':y='{y}':format={ofmt}:{on}",
                 pic_name(index),
-                self.fade(o, seg, &tag, "colorchannelmixer", |v| format!(
-                    "aa={}",
-                    num(v)
-                )),
-                pic.x,
-                pos(|k| k.x),
-                num(x0),
-                pic.y,
-                pos(|k| k.y),
-                num(y0),
             );
             return;
         }
@@ -1769,8 +1787,7 @@ mod tests {
                 overlays: vec![o],
                 ..Edit::default()
             };
-            let chain = drawn(&frame(&edit), Span::new(0.0, 10.0));
-            chain
+            drawn(&frame(&edit), Span::new(0.0, 10.0))
         };
         // As cheap as it can be.
         assert_eq!(
@@ -1806,7 +1823,7 @@ mod tests {
         };
         let f = frame(&edit);
         let run = |a, b| {
-            f.fade(&o, Span::new(a, b), "x", "lutyuv", |v| {
+            f.fade(&o, Span::new(a, b), "x", true, "lutyuv", |v| {
                 format!("y=val*{v:.3}")
             })
         };
@@ -1977,8 +1994,8 @@ mod tests {
         let chain = drawn(&f, Span::new(0.0, 10.0));
         assert!(
             chain.contains(
-                "movie=text3.pam[s0t3p];[s0t3m][s0t3p]overlay=\
-                 x='400+round(W*(0.250000-0.250000))':y='-6+round("
+                "movie=text3.pam,crop=iw-2:ih-2:'2':'2'[s0t3p];[s0t3m][s0t3p]overlay=\
+                 x='402':y='-4':"
             ),
             "{chain}"
         );
