@@ -115,7 +115,7 @@ fn zoom_moves(edit: &Edit) -> bool {
 
 /// `Settings::cq` that looks like the source. With a blur and a text drawn, against the same
 /// without loss: a 1080p60 screen recording (10 Mbps) came out at VMAF 97.6 to 98.3 and 1.1
-/// to 1.7 times its bitrate, a phone's 4K60 clip (61 Mbps) at 99.4 to 99.8 and 0.8 to 1.2
+/// to 1.7 times its bitrate, a phone's 4K60 clip (61 Mbps) at 99.4 to 99.8 and 0.7 to 1.2
 /// times. Intel and AMD are guesses, there was no such GPU to measure.
 fn keep_quality_cq(enc: &EncoderSpec) -> i64 {
     match (enc.family, enc.codec) {
