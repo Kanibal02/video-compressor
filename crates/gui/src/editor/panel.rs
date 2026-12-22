@@ -513,6 +513,14 @@ impl Editor {
                     ui.label(RichText::new("Font").color(theme::MUTED));
                     fonts.picker(ui, font);
                 });
+                let lacking = fonts.lacking(font.as_ref(), *bold, text);
+                if !lacking.is_empty() {
+                    let warning = format!(
+                        "This font doesn't have {lacking} - in the saved video that will be an \
+                         empty box."
+                    );
+                    ui.label(RichText::new(warning).size(theme::SMALL).color(theme::WARN));
+                }
                 slider(ui, "Size", size, 0.02..=0.4, percent)
                     .on_hover_text("Font size as a share of the picture's height");
                 ui.horizontal(|ui| {

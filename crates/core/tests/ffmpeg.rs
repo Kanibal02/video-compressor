@@ -825,4 +825,39 @@ fn styled_effects_at_full_quality() {
         let want = grey + (235.0 - grey) * t / 4.0;
         assert!((got - want).abs() < 5.0, "frame {frame}: {got}, not {want}");
     }
+
+    // With a zoom that begins to move in the middle, no frame is lost at the end. Matroska
+    // with a start in the middle and copied sound begins with the picture, not with the sound
+    // before it.
+    let zoom = [(1.0, 1.0), (3.0, 2.0)].map(|(t, zoom)| ZoomKey {
+        t,
+        zoom,
+        x: 0.5,
+        y: 0.5,
+    });
+    let edit = Edit {
+        cuts: Vec::new(),
+        zoom: zoom.to_vec(),
+        ..edit
+    };
+    let s = Settings {
+        container: Container::Mkv,
+        ..s
+    };
+    let trim = Trim::new(Some(0.5), None);
+    let plan = make_edit_plan(&info, &s, None, trim, &edit);
+    let out = tmp.path().join("late.mkv").to_string_lossy().into_owned();
+    let r = encode_edit(&info, &plan, &s, &out, trim, &edit, &calib, None, None).unwrap();
+    let times = Command::new(ffprobe_path())
+        .args(["-v", "error", "-select_streams", "v", "-of", "csv=p=0"])
+        .args(["-show_entries", "packet=pts_time", &r.output])
+        .output()
+        .unwrap()
+        .stdout;
+    let times: Vec<f64> = String::from_utf8_lossy(&times)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    assert_eq!(times.len(), 105);
+    assert!(times.iter().copied().fold(f64::MAX, f64::min) < 0.05);
 }

@@ -7,7 +7,7 @@ use egui::{
     Align2, Color32, ColorImage, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect,
     RichText, Sense, TextEdit, TextureHandle, TextureOptions, pos2, vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Once, OnceLock};
@@ -71,6 +71,8 @@ fn find_fonts(ctx: &egui::Context) {
 enum Ask {
     /// The whole font, to draw with.
     Load(PathBuf),
+    /// Which characters a font has.
+    Letters(PathBuf),
     /// A font's name drawn in itself.
     Sample {
         family: String,
@@ -81,6 +83,7 @@ enum Ask {
 
 enum Answer {
     Loaded(PathBuf, Option<FontData>),
+    Letters(PathBuf, Option<HashSet<u32>>),
     Sample(String, Option<ColorImage>),
 }
 
@@ -98,6 +101,8 @@ pub struct TextFonts {
     samples: HashMap<String, Sample>,
     /// Files being read, or (`false`) that can't be used.
     files: HashMap<PathBuf, bool>,
+    /// The characters the fonts have, `None` while not known.
+    letters: HashMap<PathBuf, Option<HashSet<u32>>>,
     /// Names of the fonts last chosen, the latest first.
     recent: Vec<String>,
     search: String,
@@ -120,6 +125,7 @@ impl TextFonts {
             answers,
             samples: HashMap::new(),
             files: HashMap::new(),
+            letters: HashMap::new(),
             recent,
             search: String::new(),
         }
@@ -156,6 +162,9 @@ impl TextFonts {
                 Answer::Loaded(path, None) => {
                     log::warn!("a font of the video can't be read, drawing Segoe UI instead");
                     self.files.insert(path, false);
+                }
+                Answer::Letters(path, letters) => {
+                    self.letters.insert(path, letters);
                 }
                 Answer::Sample(family, image) => {
                     let s = match image {
@@ -198,6 +207,32 @@ impl TextFonts {
             self.ask(Ask::Load(path.clone()));
         }
         standard
+    }
+
+    /// The characters of `text` its font doesn't have. The preview borrows them from other
+    /// fonts, but ffmpeg can't, and draws empty boxes.
+    pub fn lacking(&mut self, font: Option<&TextFont>, bold: bool, text: &str) -> String {
+        if text.is_ascii() {
+            return String::new();
+        }
+        let path = match font {
+            Some(TextFont { bold: Some(b), .. }) if bold => b.clone(),
+            Some(f) => f.regular.clone(),
+            None => {
+                let dir = std::env::var_os("SystemRoot").map(PathBuf::from);
+                let file = if bold { "segoeuib.ttf" } else { "segoeui.ttf" };
+                dir.unwrap_or_default().join("Fonts").join(file)
+            }
+        };
+        match self.letters.get(&path) {
+            Some(Some(has)) => not_in(has, text),
+            Some(None) => String::new(),
+            None => {
+                self.letters.insert(path.clone(), None);
+                self.ask(Ask::Letters(path));
+                String::new()
+            }
+        }
     }
 
     fn sample(&mut self, ui: &egui::Ui, font: &TextFont) -> &Sample {
@@ -406,6 +441,27 @@ fn lines(names: &[&str], search: &str, recent: &[String]) -> Vec<Line> {
     out
 }
 
+/// The characters of `text` that aren't in `has`, each once.
+fn not_in(has: &HashSet<u32>, text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        // Joiners and the like can't be seen themselves.
+        let hidden =
+            c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}');
+        if !c.is_ascii() && !hidden && !has.contains(&u32::from(c)) && !out.contains(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn letters(file: &Path) -> Option<HashSet<u32>> {
+    use skrifa::MetadataProvider as _;
+    let bytes = std::fs::read(file).ok()?;
+    let font = skrifa::FontRef::from_index(&bytes, 0).ok()?;
+    Some(font.charmap().mappings().map(|m| m.0).collect())
+}
+
 fn egui_name(path: &Path) -> String {
     format!("file:{}", path.display())
 }
@@ -419,6 +475,10 @@ fn work(ctx: &egui::Context, asked: &Receiver<Ask>, answer: &Sender<Answer>) {
                 let data = std::fs::read(&path).ok().map(FontData::from_owned);
                 let data = data.filter(|d| draw(d.clone(), "Abc", 1.0).is_some());
                 Answer::Loaded(path, data)
+            }
+            Ask::Letters(path) => {
+                let has = letters(&path);
+                Answer::Letters(path, has)
             }
             Ask::Sample {
                 family,
@@ -533,6 +593,19 @@ mod tests {
     fn something_that_is_no_font_is_not_drawn() {
         assert!(draw(FontData::from_owned(vec![1, 2, 3]), "Abc", 1.0).is_none());
         assert!(draw(FontData::from_owned(Vec::new()), "Abc", 1.0).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn letters_a_font_lacks_are_found() {
+        let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap();
+        let has = letters(&dir.join("Fonts").join("segoeui.ttf")).unwrap();
+        assert_eq!(not_in(&has, "Zażółć Ж € a\nb\u{fe0f}"), "");
+        assert_eq!(
+            not_in(&has, "\u{1F600} hi \u{1F600}\u{4F60}"),
+            "\u{1F600}\u{4F60}"
+        );
+        assert!(letters(&dir.join("Fonts").join("nothere.ttf")).is_none());
     }
 
     #[cfg(windows)]

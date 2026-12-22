@@ -432,7 +432,7 @@ impl Frame<'_> {
                 at = end;
             }
             filters(&mut g, k, *seg);
-            // The zoom's `fps` may have lost the last frame.
+            // Should a part come short, its last frame stays, so the next one starts on time.
             let _ = write!(
                 g,
                 ",tpad=stop=3:stop_mode=clone,setpts=N/({})/TB,trim=end_frame={frames},\
@@ -799,8 +799,8 @@ impl Frame<'_> {
             let _ = write!(chain, "[{tag}v{i}]");
         }
         // unsafe: the pieces have the same size, but their pixel shapes may be rounded
-        // differently.
-        let _ = write!(chain, "concat=n={n}:unsafe=1,fps={}", self.rate);
+        // differently. The frames are counted as in `blurs`, for the same reason.
+        let _ = write!(chain, "concat=n={n}:unsafe=1,setpts=N/({})/TB", self.rate);
     }
 
     /// From the work size to the output's.
@@ -1603,7 +1603,12 @@ pub(crate) fn build_edit_commands(
     let silent = graph_args(join(false), "graph1.txt");
     let full = graph_args(join(true), "graph.txt");
 
-    let (mut amap, acodec) = command::audio_args(info, plan, s);
+    let (mut amap, mut acodec) = command::audio_args(info, plan, s);
+    if n == 1 && begin(segs[0]) > 0.0 && acodec.last().is_some_and(|a| a == "copy") {
+        // Copied sound would begin at the keyframe before the part, like a copied picture.
+        // Matroska can't hide that: the file would start with sound that was cut off.
+        push(&mut acodec, &["-copypriorss:a", "0"]);
+    }
     if n > 1 {
         amap = (0..tracks)
             .flat_map(|j| ["-map".to_string(), format!("[aout{j}]")])
