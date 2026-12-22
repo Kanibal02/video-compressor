@@ -19,12 +19,12 @@ use crate::{Frame, Playing, Shared, State};
 const MAX_RATE: f64 = 60.0;
 
 /// What is left to play from `start`: the rest of the segment it is in (or the next one) and
-/// all later ones. From the top when nothing is left.
+/// all later ones. From the top when nothing but a last picture is left.
 pub(crate) fn playlist(segments: &[Span], start: f64, frame: f64) -> Vec<Span> {
     let rest = |from: f64| -> Vec<Span> {
         segments
             .iter()
-            .filter(|s| s.end - from > frame / 2.0)
+            .filter(|s| s.start >= from || s.end - from > frame * 1.5)
             .map(|s| Span::new(s.start.max(from), s.end))
             .collect()
     };
@@ -235,7 +235,14 @@ fn finish(shared: &Shared, epoch: u64, frame: Option<Arc<Frame>>, error: Option<
     }
     match error {
         Some(error) => state.error = Some(error.into()),
-        None => state.position = state.segments.last().map_or(0.0, |s| s.end),
+        // On the last picture, not after it: there no effect would be visible any more, and
+        // a new one would start where nothing is left to show it on.
+        None => {
+            let grid = state.grid;
+            state.position = state.segments.last().map_or(0.0, |s| {
+                grid.time(grid.index(s.end - 0.5 / grid.fps)).max(s.start)
+            });
+        }
     }
     drop(state);
     (shared.notify)();
@@ -433,6 +440,10 @@ mod tests {
         assert_eq!(playlist(&segments, 8.0, f), [s(8.0, 10.0), s(13.0, 20.0)]);
         assert_eq!(playlist(&segments, 5.0, f), segments[1..]);
         assert_eq!(playlist(&segments, 20.0, f), segments);
+        // On the last picture, where playback stops: from the top.
+        assert_eq!(playlist(&segments, 20.0 - f, f), segments);
+        assert_eq!(playlist(&segments, 10.0 - f, f), segments[2..]);
+        assert_eq!(playlist(&[s(0.0, f)], 0.0, f), [s(0.0, f)]);
         assert!(playlist(&[], 1.0, f).is_empty());
         assert_eq!(source_at(&segments, 0.0), 0.0);
         assert_eq!(source_at(&segments, 2.5), 2.5);

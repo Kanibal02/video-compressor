@@ -101,7 +101,7 @@ pub(crate) fn cut(
 
     // The mp4/mov demuxer seeks by presentation time. For others ffmpeg seeks 3/23 s
     // earlier when the video has B-frames, which would start a keyframe too early.
-    let b_frames = has_b_frames(&src)?;
+    let (b_frames, begin) = stream_facts(&src)?;
     let early = if b_frames && matches!(ext, "mkv" | "webm") {
         3.0 / 23.0 + 0.001
     } else {
@@ -112,7 +112,7 @@ pub(crate) fn cut(
     for (i, seg) in segs.iter().enumerate() {
         let mut cmd = base_cmd();
         let key = if seg.start > LEAD {
-            keyframe_before(&src, seg.start)?
+            keyframe_before(&src, seg.start, begin)?
         } else {
             0.0
         };
@@ -182,18 +182,35 @@ fn ffprobe(args: &[&str], path: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn has_b_frames(path: &str) -> Result<bool> {
-    let text = ffprobe(&["-show_entries", "stream=has_b_frames"], path)?;
-    let first = text.split([',', '\n', '\r']).next().unwrap_or("");
-    Ok(first.trim().parse::<u32>().is_ok_and(|n| n > 0))
+/// Whether the video has B-frames, and the file's start time: ffprobe's packet times count
+/// from there, ffmpeg's `-ss` and everything in the editor from 0.
+fn stream_facts(path: &str) -> Result<(bool, f64)> {
+    let text = ffprobe(
+        &["-show_entries", "stream=has_b_frames:format=start_time"],
+        path,
+    )?;
+    Ok(parse_facts(&text))
 }
 
-/// Time of the last keyframe at or before `t` seconds, 0 when there is none.
-fn keyframe_before(path: &str, t: f64) -> Result<f64> {
+/// The stream's line comes first, the format's last.
+fn parse_facts(text: &str) -> (bool, f64) {
+    let mut lines = text.lines().map(|l| l.trim().trim_end_matches(','));
+    let first = lines.next().unwrap_or("");
+    let begin = lines.filter_map(|l| l.parse::<f64>().ok()).next_back();
+    (
+        first.parse::<u32>().is_ok_and(|n| n > 0),
+        begin.filter(|b| b.is_finite()).unwrap_or(0.0),
+    )
+}
+
+/// Time of the last keyframe at or before `t` seconds, 0 when there is none. `begin` is the
+/// file's start time.
+fn keyframe_before(path: &str, t: f64, begin: f64) -> Result<f64> {
+    let t = t + begin;
     // ffprobe starts reading at a keyframe before the given time, usually the one wanted.
     // Where that seek lands too late, look further back.
     for back in [0.5, 10.0, 60.0, f64::INFINITY] {
-        let from = (t - back).max(0.0);
+        let from = (t - back).max(begin.min(0.0));
         let range = format!("{}%{}", fmt_fixed(from, 3), fmt_fixed(t + 0.2, 3));
         let text = ffprobe(
             &[
@@ -205,9 +222,9 @@ fn keyframe_before(path: &str, t: f64) -> Result<f64> {
             path,
         )?;
         if let Some(key) = last_keyframe(&text, t) {
-            return Ok(key);
+            return Ok((key - begin).max(0.0));
         }
-        if from <= 0.0 {
+        if from <= begin.min(0.0) {
             break;
         }
     }
@@ -245,6 +262,16 @@ mod tests {
         ] {
             assert_eq!(container_ext(src), ext, "{src}");
         }
+    }
+
+    #[test]
+    fn facts_lines() {
+        assert_eq!(parse_facts("2\r\n1.978667\r\n"), (true, 1.978667));
+        assert_eq!(parse_facts("0,\n0.000000\n"), (false, 0.0));
+        // Streams listed once more under their program (MPEG-TS), and nothing known.
+        assert_eq!(parse_facts("1\n1\n1.4\n"), (true, 1.4));
+        assert_eq!(parse_facts("0\nN/A\n"), (false, 0.0));
+        assert_eq!(parse_facts(""), (false, 0.0));
     }
 
     #[test]

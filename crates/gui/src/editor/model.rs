@@ -118,6 +118,8 @@ impl Doc {
     /// the video.
     pub fn add_overlay(&mut self, kind: OverlayKind, t: f64, info: &MediaInfo) -> u32 {
         let id = self.next_id();
+        // At the very end it would have no time to be seen in.
+        let t = t.min(last_frame(info.fps, info.duration));
         let (vx, vy, size) = view_at(&self.edit.zoom, t);
         let (mut x, mut y, mut w, mut h) = (0.5, 0.5, 0.0, 0.0);
         if let OverlayKind::Blur { .. } = kind {
@@ -727,6 +729,9 @@ mod tests {
         assert_eq!(o.center_at(4.0), (0.75, 0.25));
         assert_eq!(o.span, Span::new(4.0, 20.0));
         assert!((o.w * 1920.0 - o.h * 1080.0).abs() < 1e-9);
+        let last = d.add_overlay(blur(), 20.0, &info());
+        assert!(!d.overlay(last).unwrap().span.is_empty());
+        d.edit.overlays.pop();
         let copy = d.duplicate(id).unwrap();
         assert_ne!(copy, id);
         assert_eq!(d.duplicate(99), None);
