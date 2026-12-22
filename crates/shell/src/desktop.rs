@@ -174,6 +174,11 @@ mod imp {
     }
 
     pub(super) fn beep() {
+        // Test runs are silent (the preview player checks the same two).
+        let test_run = ["VIDCOMP_NO_SOUND", "VIDCOMP_GUI_POS"];
+        if test_run.iter().any(|v| std::env::var_os(v).is_some()) {
+            return;
+        }
         // SAFETY: plain call.
         let _ = unsafe { MessageBeep(MB_OK) };
     }
