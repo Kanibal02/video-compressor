@@ -6,7 +6,7 @@
 //! `concat`. Scaling comes first because the effects cost time per pixel; only a zoom keeps
 //! more resolution than the output has, as much as its largest magnification can show.
 //!
-//! Files the filters read (texts, fonts, masks, very long graphs) go to the job's temp
+//! Files the filters read (texts, fonts, very long graphs) go to the job's temp
 //! folder, which is ffmpeg's working directory, and are named by plain relative names, so
 //! nothing the user typed or any path ever needs escaping.
 
@@ -156,7 +156,7 @@ impl Frame<'_> {
         let overlays: Vec<(usize, &Overlay)> = self.edit.overlays.iter().enumerate().collect();
         for (i, o) in overlays.iter().filter(visible) {
             if let OverlayKind::Blur { shape, strength } = o.kind {
-                self.blur(chain, seg, o, shape, strength, *i, &format!("{tag}b{i}"));
+                self.blur(chain, seg, o, shape, strength, &format!("{tag}b{i}"));
             }
         }
         self.zoom(chain, seg);
@@ -177,7 +177,6 @@ impl Frame<'_> {
 
     /// Cuts the box out, blurs it and lays it back over the frame. An ellipse mixes the
     /// blurred and the sharp box through a mask first.
-    #[allow(clippy::too_many_arguments)]
     fn blur(
         &self,
         chain: &mut String,
@@ -185,7 +184,6 @@ impl Frame<'_> {
         o: &Overlay,
         shape: BlurShape,
         strength: f64,
-        index: usize,
         tag: &str,
     ) {
         let (fw, fh) = (f64::from(self.work.0), f64::from(self.work.1));
@@ -239,19 +237,17 @@ impl Frame<'_> {
                 let _ = write!(chain, ",{gblur}[{tag}p]");
             }
             BlurShape::Ellipse => {
-                // The mask is one still picture; its chroma planes are the same at half size.
-                let gray = if self.ten { "gray10le" } else { "gray" };
+                // The mask is drawn once, over the part's first frame rather than a picture
+                // of its own: with other colour tags ffmpeg would convert it like a video
+                // frame and let the sharp picture through.
+                let max = if self.ten { 1023 } else { 255 };
                 let _ = write!(
                     chain,
-                    ",split[{tag}o][{tag}g];[{tag}g]{gblur}[{tag}q];\
-                     movie={mask},format={gray},split[{tag}y][{tag}h];\
-                     [{tag}h]scale={cw}:{ch},format={gray},split[{tag}u][{tag}v];\
-                     [{tag}y][{tag}u][{tag}v]mergeplanes=0x001020:{fmt}[{tag}k];\
+                    ",split=3[{tag}o][{tag}g][{tag}f];[{tag}g]{gblur}[{tag}q];\
+                     [{tag}f]trim=end_frame=1,geq=lum='{luma}':cb='{chroma}':cr='{chroma}'[{tag}k];\
                      [{tag}o][{tag}q][{tag}k]maskedmerge[{tag}p]",
-                    mask = mask_name(index),
-                    cw = bw / 2,
-                    ch = bh / 2,
-                    fmt = self.fmt,
+                    luma = ellipse_expr(bw, bh, max),
+                    chroma = ellipse_expr(bw / 2, bh / 2, max),
                 );
             }
         }
@@ -354,13 +350,6 @@ impl Frame<'_> {
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         for (i, o) in self.edit.overlays.iter().enumerate() {
             match &o.kind {
-                OverlayKind::Blur {
-                    shape: BlurShape::Ellipse,
-                    ..
-                } => {
-                    let (w, h) = self.blur_box(o);
-                    files.push((mask_name(i), ellipse_mask(w, h)));
-                }
                 OverlayKind::Blur { .. } => {}
                 OverlayKind::Text { text, bold, .. } => {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -385,10 +374,6 @@ impl Frame<'_> {
     }
 }
 
-fn mask_name(index: usize) -> String {
-    format!("mask{index}.pgm")
-}
-
 fn text_name(index: usize) -> String {
     format!("text{index}.txt")
 }
@@ -408,23 +393,16 @@ fn font_file(bold: bool) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// A grey picture (PGM), white inside the ellipse that fills it, with a soft edge one
-/// pixel wide.
-fn ellipse_mask(w: u32, h: u32) -> Vec<u8> {
-    let mut out = format!("P5\n{w} {h}\n255\n").into_bytes();
+/// The mask of an ellipse that fills a plane of `w` x `h`, for `geq`: `max` inside, with a
+/// soft edge one pixel wide. The distance to the edge comes from the implicit equation and
+/// its gradient.
+fn ellipse_expr(w: u32, h: u32, max: u32) -> String {
     let (rx, ry) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
-    for y in 0..h {
-        let dy = (f64::from(y) + 0.5 - ry) / ry;
-        for x in 0..w {
-            let dx = (f64::from(x) + 0.5 - rx) / rx;
-            // Distance to the edge in pixels, from the implicit equation and its gradient.
-            let f = dx * dx + dy * dy - 1.0;
-            let grad = 2.0 * ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
-            let d = if grad > 0.0 { f / grad } else { -1.0 };
-            out.push(((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8);
-        }
-    }
-    out
+    format!(
+        "st(0,(X+0.5-{rx})/{rx});st(1,(Y+0.5-{ry})/{ry});\
+         {max}*clip(0.5-(ld(0)*ld(0)+ld(1)*ld(1)-1)\
+         /max(2*hypot(ld(0)/{rx},ld(1)/{ry}),0.000001),0,1)"
+    )
 }
 
 /// Frames per second of the output.
@@ -738,16 +716,6 @@ mod tests {
         assert_eq!(many.len(), MAX_INPUTS);
         assert_eq!((many[0].start, many[MAX_INPUTS - 1].end), (0, 40));
         assert!(many.windows(2).all(|w| w[0].end == w[1].start));
-    }
-
-    #[test]
-    fn the_mask_is_an_ellipse() {
-        let m = ellipse_mask(40, 20);
-        let px = &m[m.len() - 800..];
-        assert!(m.starts_with(b"P5\n40 20\n255\n"));
-        assert_eq!((px[0], px[10 * 40 + 20]), (0, 255));
-        let area = px.iter().map(|p| f64::from(*p) / 255.0).sum::<f64>();
-        assert!((area / 800.0 - std::f64::consts::FRAC_PI_4).abs() < 0.01);
     }
 
     #[test]
