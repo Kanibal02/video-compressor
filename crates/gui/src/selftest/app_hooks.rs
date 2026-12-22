@@ -133,6 +133,11 @@ impl App {
                         e.test_seek(f64::from(ms) / 1000.0);
                     }
                 }
+                Cmd::LogTimes(name) => {
+                    if let Some(e) = &mut self.editor {
+                        log::info!("TIMES {name}: {}", e.test_times());
+                    }
+                }
                 Cmd::LogRect(name) => {
                     let ppp = ctx.pixels_per_point();
                     if let Some(p) = probed(ctx, name) {

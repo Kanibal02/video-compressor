@@ -10,6 +10,7 @@ use egui::{
     pos2, vec2,
 };
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use vidcomp_core::{Edit, MediaInfo, Overlay, OverlayKind, Span};
 use vidcomp_player::{Frame, Seek};
@@ -565,6 +566,57 @@ impl Timeline {
         ui.painter().rect_filled(thumb, 2.5, fill);
     }
 
+    /// Says that there are effects above or below the visible rows. A click goes there.
+    fn more_rows(&mut self, ui: &egui::Ui, a: &Areas, k: &Track<'_>) {
+        let items = k.doc.items();
+        let (above, below) = hidden_rows(items.len(), a.row_h, a.rows.height(), self.scroll);
+        for (up, rows) in [(true, above), (false, below)] {
+            let hidden = items.get(rows).unwrap_or(&[]);
+            if hidden.is_empty() {
+                continue;
+            }
+            let painter = ui.painter();
+            let font = FontId::proportional(theme::SMALL);
+            let galley = painter.layout_no_wrap(more_label(hidden), font, theme::TEXT_BRIGHT);
+            let size = vec2(galley.size().x + 32.0, 17.0);
+            let y = if up {
+                a.rows.top() + size.y / 2.0
+            } else {
+                a.rows.bottom() - size.y / 2.0
+            };
+            let rect = Rect::from_center_size(pos2(a.rows.center().x, y), size);
+            let id = ui.scope_id().with(("more rows", up));
+            let r = ui.interact(rect, id, Sense::click());
+            crate::probe_ui!(ui, r, "ed_more:{}", if up { "up" } else { "down" });
+            let fill = if r.hovered() {
+                theme::ACCENT_HOVER
+            } else {
+                theme::ACCENT
+            };
+            painter.rect(
+                rect,
+                8.5,
+                fill,
+                Stroke::new(1.0, theme::BG),
+                StrokeKind::Outside,
+            );
+            let c = rect.left_center() + vec2(12.0, 0.0);
+            let dy = if up { -2.5 } else { 2.5 };
+            painter.line(
+                vec![c + vec2(-4.0, -dy), c + vec2(0.0, dy), c + vec2(4.0, -dy)],
+                Stroke::new(1.5, theme::TEXT_BRIGHT),
+            );
+            let at = pos2(rect.left() + 22.0, rect.center().y - galley.size().y / 2.0);
+            painter.galley(at, galley, theme::TEXT_BRIGHT);
+            if r.clicked() {
+                let page = (a.rows.height() - a.row_h).max(a.row_h);
+                self.scroll += if up { -page } else { page };
+                self.scroll_rows(a, k);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
     /// Draws everything and handles the mouse. Returns where the playhead should go.
     pub fn show(
         &mut self,
@@ -617,6 +669,7 @@ impl Timeline {
         self.draw_strip(ui, &painter, a.strip, k);
         self.draw_rows(ui, &painter, &a, k);
         self.draw_playhead(ui, &painter, &r, &a, k);
+        self.more_rows(ui, &a, k);
         seek
     }
 
@@ -1457,6 +1510,23 @@ impl Timeline {
     }
 }
 
+/// The rows that are more than half hidden above and below the visible stretch.
+fn hidden_rows(n: usize, row: f32, height: f32, scroll: f32) -> (Range<usize>, Range<usize>) {
+    let middle = |i: usize| (i as f32 + 0.5) * row - scroll;
+    let first = (0..n).find(|i| middle(*i) >= 0.0).unwrap_or(n);
+    let end = (first..n).find(|i| middle(*i) > height).unwrap_or(n);
+    (0..first, end..n)
+}
+
+/// "3 more", with the zoom by its name: there is only one.
+fn more_label(hidden: &[Item]) -> String {
+    match (hidden.contains(&Item::Zoom), hidden.len()) {
+        (true, 1) => "Zoom".into(),
+        (true, n) => format!("Zoom and {} more", n - 1),
+        (false, n) => format!("{n} more"),
+    }
+}
+
 /// The pointer over something, or dragging it.
 fn cursor(grab: Grab, held: bool) -> Option<CursorIcon> {
     match grab {
@@ -1675,6 +1745,22 @@ mod tests {
         }
         assert_eq!(Heights::strip_for(0.0, 1), STRIP_MIN);
         assert_eq!(Heights::strip_for(9999.0, 1), STRIP_MAX);
+    }
+
+    #[test]
+    fn hidden_rows_are_counted() {
+        // 10 rows of 20 points, 70 points of them visible.
+        assert_eq!(hidden_rows(10, 20.0, 70.0, 0.0), (0..0, 4..10));
+        assert_eq!(hidden_rows(10, 20.0, 70.0, 35.0), (0..2, 5..10));
+        assert_eq!(hidden_rows(10, 20.0, 70.0, 130.0), (0..6, 10..10));
+        assert_eq!(hidden_rows(3, 20.0, 60.0, 0.0), (0..0, 3..3));
+        assert_eq!(hidden_rows(0, 20.0, 0.0, 0.0), (0..0, 0..0));
+        assert_eq!(more_label(&[Item::Zoom]), "Zoom");
+        assert_eq!(
+            more_label(&[Item::Overlay(1), Item::Zoom]),
+            "Zoom and 1 more"
+        );
+        assert_eq!(more_label(&[Item::Overlay(1); 3]), "3 more");
     }
 
     #[test]

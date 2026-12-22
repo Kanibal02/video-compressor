@@ -4,6 +4,7 @@
 
 mod blur;
 mod canvas;
+mod caption;
 mod fonts;
 mod icons;
 mod model;
@@ -36,7 +37,7 @@ use vidcomp_queue::{JobId, JobView};
 
 const TOP: f32 = 48.0;
 const TRANSPORT: f32 = 44.0;
-const PANEL: f32 = 268.0;
+const PANEL: f32 = 288.0;
 /// The picture keeps at least this height, however large the timeline is wanted.
 const PICTURE_MIN: f32 = 170.0;
 /// Seconds the pointer has to rest before a tooltip near the timeline shows.
@@ -241,10 +242,18 @@ pub struct Editor {
     typing: bool,
     popup: bool,
     focus_text: bool,
+    /// Outline and shadow for the next text that gets them.
+    style: panel::TextStyle,
+    /// The panel has little height, and which of an effect's two pages it shows then.
+    low: bool,
+    time_page: bool,
     /// Playback was interrupted by dragging on the timeline and goes on afterwards.
     resume: bool,
     /// The parts playback was started with.
     playing_parts: Vec<Span>,
+    /// Frames drawn since the self-test last asked, and what they took.
+    #[cfg(feature = "selftest")]
+    took: Vec<Duration>,
 }
 
 impl Editor {
@@ -293,8 +302,13 @@ impl Editor {
             typing: false,
             popup: false,
             focus_text: false,
+            style: panel::TextStyle::default(),
+            low: false,
+            time_page: false,
             resume: false,
             playing_parts: Vec::new(),
+            #[cfg(feature = "selftest")]
+            took: Vec::new(),
         })
     }
 
@@ -693,6 +707,15 @@ impl Editor {
 
     /// Draws the editor over all of `ui`. `blocked`: a dialog of the app is open.
     pub fn show(&mut self, ui: &mut egui::Ui, blocked: bool) -> Option<Outcome> {
+        #[cfg(feature = "selftest")]
+        let started = Instant::now();
+        let out = self.layout(ui, blocked);
+        #[cfg(feature = "selftest")]
+        self.took.push(started.elapsed());
+        out
+    }
+
+    fn layout(&mut self, ui: &mut egui::Ui, blocked: bool) -> Option<Outcome> {
         let ctx = ui.ctx().clone();
         // The wheel zooms the picture over several frames: one step as well.
         let busy = if ui.input(|i| {
@@ -1151,6 +1174,21 @@ fn tip_at(r: Response, side: RectAlign, text: &str) -> Response {
 impl Editor {
     pub fn test_seek(&mut self, t: f64) {
         self.seek(t, Seek::Exact);
+    }
+
+    /// How long drawing took since the last call: "120 frames, 1.20 ms on average, ...".
+    pub fn test_times(&mut self) -> String {
+        let mut t: Vec<f64> = self.took.drain(..).map(|d| d.as_secs_f64() * 1e3).collect();
+        t.sort_by(f64::total_cmp);
+        let at = |f: usize| t.get(t.len() * f / 100).copied().unwrap_or(0.0);
+        let mean = t.iter().sum::<f64>() / t.len().max(1) as f64;
+        format!(
+            "{} frames, {mean:.2} ms on average, median {:.2}, 95% under {:.2}, longest {:.2}",
+            t.len(),
+            at(50),
+            at(95),
+            t.last().copied().unwrap_or(0.0)
+        )
     }
 
     pub fn test_value(&self, key: &str) -> serde_json::Value {

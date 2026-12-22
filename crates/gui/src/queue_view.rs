@@ -916,11 +916,20 @@ fn plan_cell(ui: &mut egui::Ui, j: &JobView) {
         ui.label(j.plan_label());
         return;
     };
-    cell_label(ui, &j.plan_label(), theme::quality_color(&p.quality)).on_hover_ui(|ui| {
+    let keep = j.edit.is_keep_quality();
+    let color = theme::quality_color(if keep { "CQ" } else { &p.quality });
+    cell_label(ui, &j.plan_label(), color).on_hover_ui(|ui| {
         let mut tip = vec![format!(
             "Output: {}x{} @ {:.3} fps",
             p.width, p.height, p.fps
         )];
+        if keep {
+            tip.push(
+                "Keep quality: encoded so well that you won't see a difference. The target size \
+                 doesn't apply, and the file can get larger than the original."
+                    .into(),
+            );
+        }
         if let Some(v) = p.video_kbps {
             tip.push(format!("Video: {}", fmt_kbps(v)));
         }

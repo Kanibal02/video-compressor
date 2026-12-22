@@ -98,7 +98,7 @@ fn reduce(
 
 /// Radii of three box blurs that together come closest to a gaussian (a box of width `w` has
 /// the variance `(w² - 1) / 12`).
-fn box_radii(sigma: f32) -> [usize; 3] {
+pub fn box_radii(sigma: f32) -> [usize; 3] {
     let var = 12.0 * sigma * sigma;
     let ideal = (var / 3.0 + 1.0).sqrt();
     let mut low = ideal.floor() as i32;
@@ -113,7 +113,13 @@ fn box_radii(sigma: f32) -> [usize; 3] {
 
 /// One box blur along the rows of a `w` x `h` picture, written transposed. Pixels beyond the
 /// edge count as the edge pixel.
-fn box_pass(src: &[[f32; 3]], dst: &mut [[f32; 3]], w: usize, h: usize, r: usize) {
+pub fn box_pass<const N: usize>(
+    src: &[[f32; N]],
+    dst: &mut [[f32; N]],
+    w: usize,
+    h: usize,
+    r: usize,
+) {
     let scale = 1.0 / (2 * r + 1) as f32;
     for y in 0..h {
         let row = &src[y * w..(y + 1) * w];
@@ -121,14 +127,14 @@ fn box_pass(src: &[[f32; 3]], dst: &mut [[f32; 3]], w: usize, h: usize, r: usize
         let mut sum = row[0].map(|v| v * (r + 1) as f32);
         for x in 1..=r {
             let p = at(x);
-            for c in 0..3 {
+            for c in 0..N {
                 sum[c] += p[c];
             }
         }
         for x in 0..w {
             dst[x * h + y] = sum.map(|v| v * scale);
             let (add, sub) = (at(x + r + 1), row[x.saturating_sub(r)]);
-            for c in 0..3 {
+            for c in 0..N {
                 sum[c] += add[c] - sub[c];
             }
         }

@@ -51,6 +51,15 @@ fn drag(w: &'static str, from: [f32; 2], to: [f32; 2], m: Modifiers) -> Vec<Step
     ]
 }
 
+/// Goes to a page of the effect's properties, in a window so low that there are two.
+fn page(name: &'static str) -> Vec<Step> {
+    let mut s = vec![wait(0.2)];
+    let steps = click(name);
+    s.push(Step::Unless(name, steps.len()));
+    s.extend(steps);
+    s
+}
+
 /// Clicks the strip at this time of the 20 s.
 fn playhead(t: f32) -> Vec<Step> {
     let at = [t / 20.0, 0.4];
@@ -145,8 +154,27 @@ pub fn editor_script(real: bool) -> Vec<Step> {
     // Effects at 8 s: a blur moved with keyframes, a text.
     s.extend(playhead(8.0));
     s.extend(click("ed:+ Blur circle"));
-    s.push(Step::ExpectEnabled("seg:Cut only", false));
+    // With an effect the second choice becomes "Keep quality", and stays chosen without one.
+    s.extend(click("seg:Keep quality"));
+    s.push(expect("editor./lossless", "true"));
+    s.extend(shot("ed_keep_quality"));
+    s.extend([Step::KeyTap(Key::Delete, NONE), wait(0.3)]);
+    s.extend([
+        expect("editor.overlays", "0"),
+        expect("editor./lossless", "true"),
+        Step::ExpectEnabled("seg:Cut only", true),
+        Step::KeyTap(Key::Z, CTRL),
+        wait(0.3),
+        expect("editor.overlays", "1"),
+    ]);
+    s.extend(click("seg:Cut + compress"));
+    s.extend([
+        expect("editor./lossless", "false"),
+        expect("editor./overlays/0/feather", "0.3"),
+    ]);
+    s.extend(click("ed_video"));
     s.extend(drag("ed_blur", [1.0, 1.0], [1.15, 1.15], NONE));
+    s.extend(page("seg:Time"));
     s.extend(click("ed_keyframes"));
     s.extend(playhead(15.0));
     s.extend(drag("ed_video", [0.5, 0.5], [0.62, 0.42], NONE));
@@ -392,6 +420,34 @@ pub fn bars_script(real: bool) -> Vec<Step> {
     ]);
     s.extend(shot("eb_impact"));
 
+    // It has an outline from the start; a click adds a shadow, turned with its dial.
+    s.push(Step::Do(Cmd::Expect(
+        "editor./overlays/1/outline",
+        "null",
+        false,
+    )));
+    s.extend([expect("editor./overlays/1/shadow", "null")]);
+    s.extend(click("ed_text:Shadow"));
+    s.extend([
+        wait(0.2),
+        expect("editor./overlays/1/shadow/dx", "0.06"),
+        expect("editor./overlays/1/shadow/opacity", "0.7"),
+    ]);
+    s.extend(shot("eb_shadow"));
+    s.extend(drag("ed_shadow:direction", [0.8, 0.8], [0.0, 0.5], NONE));
+    s.push(Step::Do(Cmd::Expect(
+        "editor./overlays/1/shadow/dx",
+        "0.06",
+        false,
+    )));
+    s.extend(click("ed_shadow:softness"));
+    s.push(expect("editor./overlays/1/shadow/softness", "0.15"));
+    s.extend(click("ed_text:Outline"));
+    s.push(expect("editor./overlays/1/outline", "null"));
+    s.extend(click("ed_text:Outline"));
+    s.push(expect("editor./overlays/1/outline/width", "0.06"));
+    s.extend(shot("eb_styled"));
+
     // Copies: Ctrl+D, S at the playhead, Ctrl+C and Ctrl+V.
     s.extend(click("ed_video"));
     s.extend([Step::KeyTap(Key::D, CTRL), wait(0.2)]);
@@ -413,6 +469,7 @@ pub fn bars_script(real: bool) -> Vec<Step> {
         expect("editor./overlays/4/span/start", "2.0"),
         expect("editor./overlays/4/span/end", "6.0"),
     ]);
+    s.extend(page("seg:Time"));
     s.extend(click("ed_keyframes"));
     s.extend(playhead(4.0));
     s.extend(drag("ed_video", [0.54, 0.54], [0.3, 0.3], NONE));
@@ -474,6 +531,7 @@ pub fn drags_script() -> Vec<Step> {
     s.extend(click("ed:+ Blur box"));
     s.extend(drag_time(20.0, 14.0, ROW0));
     s.extend(playhead(6.0));
+    s.extend(page("seg:Time"));
     s.extend(click("ed_keyframes"));
     s.extend(playhead(10.0));
     s.extend(drag("ed_video", [0.5, 0.5], [0.7, 0.6], NONE));
@@ -659,6 +717,51 @@ pub fn compare_script() -> Vec<Step> {
         Step::Until(Cond::NotRunning, 120.0),
         wait(0.5),
         super::log("cmp_compressed"),
+        Step::Do(Cmd::RequestClose),
+        wait(5.0),
+        Step::Do(Cmd::Fail("the window did not close".into())),
+    ]);
+    s
+}
+
+/// How long the editor takes to draw a frame with the edit of `VIDCOMP_SELFTEST_EDIT`: paused,
+/// playing, and while the effect in the middle of the picture is dragged.
+pub fn times_script() -> Vec<Step> {
+    let times = |name| Step::Do(Cmd::LogTimes(name));
+    let mut s = vec![
+        wait(1.0),
+        Step::Do(Cmd::AddFiles),
+        Step::Until(Cond::AllReady, 60.0),
+        wait(0.3),
+        Step::Do(Cmd::LoadEdit),
+        wait(0.3),
+    ];
+    s.extend(click("trim0"));
+    s.extend([wait(2.0), Step::Do(Cmd::SeekMs(2000)), wait(1.0)]);
+    s.extend(shot("times_paused"));
+    s.push(times("before"));
+    s.extend(key(Key::Space));
+    s.extend([wait(5.0), times("playing")]);
+    s.extend(shot("times_playing"));
+    s.extend(key(Key::Space));
+    s.extend([wait(0.5), times("stopped")]);
+    s.extend([
+        Step::MoveAt("ed_video", [0.45, 0.4]),
+        wait(0.1),
+        Step::ButtonAtWith("ed_video", [0.45, 0.4], NONE, true),
+    ]);
+    for i in 0..60 {
+        let x = 0.45 + 0.2 * (i as f32 / 60.0);
+        s.extend([Step::MoveAt("ed_video", [x, 0.5]), wait(0.016)]);
+    }
+    s.extend([
+        Step::ButtonAtWith("ed_video", [0.65, 0.5], NONE, false),
+        times("dragging"),
+        wait(0.2),
+    ]);
+    s.extend(key(Key::Escape));
+    s.extend(click("dialog:Yes"));
+    s.extend([
         Step::Do(Cmd::RequestClose),
         wait(5.0),
         Step::Do(Cmd::Fail("the window did not close".into())),

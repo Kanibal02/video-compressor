@@ -2,6 +2,7 @@
 //! text, in that order), and moving and resizing them with the mouse.
 
 use super::blur::blur;
+use super::caption::{self, Look};
 use super::model::{Doc, pan, resize_box, set_key, zoom_key_at};
 use super::{Item, Keyed, Selection};
 use crate::theme;
@@ -12,14 +13,17 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use vidcomp_core::{BlurShape, MAX_ZOOM, MediaInfo, Overlay, OverlayKind, PosKey, blur_radius};
+use vidcomp_core::{
+    BlurShape, MAX_ZOOM, MediaInfo, Overlay, OverlayKind, PosKey, blur_radius, feather_alpha,
+};
 use vidcomp_player::Frame;
 
 /// Half the side of a corner handle, and how far around it still counts.
 const HANDLE: f32 = 4.5;
 const HANDLE_REACH: f32 = 9.0;
-/// Margin of a text's background box, as a fraction of the font size.
-const TEXT_PAD: f32 = 0.25;
+/// Steps from the edge of a soft blur to where it shows fully, and points around a circle.
+const SOFT_STEPS: usize = 10;
+const ROUND: usize = 72;
 
 /// What the picture needs to know from the editor.
 pub struct Scene<'a> {
@@ -59,10 +63,22 @@ struct CachedBlur {
     texture: TextureHandle,
 }
 
+/// A text with something behind it, drawn as one picture.
+struct CachedText {
+    /// Kept by egui as long as the text, its font, size and colour stay the same.
+    galley: Arc<egui::Galley>,
+    look: Look,
+    reach: [i32; 2],
+    texture: Option<TextureHandle>,
+    /// Its corner from the galley's, in pixels.
+    at: [i32; 2],
+}
+
 #[derive(Default)]
 pub struct Canvas {
     shown: Option<(Arc<Frame>, TextureHandle)>,
     blurs: HashMap<u32, CachedBlur>,
+    texts: HashMap<u32, CachedText>,
     drag: Option<(Drag, Pos2)>,
 }
 
@@ -128,46 +144,83 @@ fn color_image(f: &Frame) -> ColorImage {
     )
 }
 
-/// The picture inside `rect` as a rectangle or an ellipse; `uv` maps a screen position.
-///
-/// `tint` makes it see-through.
-fn textured(
-    texture: &TextureHandle,
+/// Points across a soft box as `(u or v, how much shows)`, close together where that changes.
+/// `ramp` is how much of the half side the change takes.
+fn soft_stops(ramp: f64) -> Vec<f64> {
+    if ramp <= 0.0 {
+        return vec![-1.0, 1.0];
+    }
+    let rise = (0..=SOFT_STEPS).map(|i| -1.0 + ramp * i as f64 / SOFT_STEPS as f64);
+    let mut stops: Vec<f64> = rise.collect();
+    let fall: Vec<f64> = stops.iter().rev().map(|u| -u).collect();
+    stops.extend(fall);
+    stops
+}
+
+/// The texture inside `rect` as a rectangle or an ellipse with soft edges; `uv` maps a screen
+/// position. `opacity` applies on top.
+fn soft_shape(
+    texture: egui::TextureId,
     rect: Rect,
-    round: bool,
-    tint: Color32,
+    (shape, feather): (BlurShape, f64),
+    opacity: f32,
     uv: impl Fn(Pos2) -> Pos2,
-) -> Shape {
-    let mut mesh = Mesh::with_texture(texture.id());
-    let mut add = |p: Pos2| {
+) -> Mesh {
+    let feather = feather.clamp(0.0, 1.0);
+    let aspect = f64::from(rect.width() / rect.height().max(0.001)).max(1e-6);
+    let mut mesh = Mesh::with_texture(texture);
+    let mut add = |u: f64, v: f64, shows: f64| {
+        let pos = rect.center() + vec2(u as f32, v as f32) * rect.size() / 2.0;
         mesh.vertices.push(Vertex {
-            pos: p,
-            uv: uv(p),
-            color: tint,
+            pos,
+            uv: uv(pos),
+            color: Color32::WHITE.gamma_multiply(opacity * shows as f32),
         });
     };
-    if round {
-        const N: u32 = 72;
-        add(rect.center());
-        for i in 0..N {
-            let a = i as f32 / N as f32 * std::f32::consts::TAU;
-            add(rect.center() + vec2(a.cos(), a.sin()) * rect.size() / 2.0);
+    match shape {
+        BlurShape::Rect => {
+            // As in `feather_alpha`: equally wide on all sides.
+            let us = soft_stops(feather / aspect.max(1.0));
+            let vs = soft_stops(feather / (1.0 / aspect).max(1.0));
+            for v in &vs {
+                for u in &us {
+                    add(*u, *v, feather_alpha(shape, feather, *u, *v, aspect));
+                }
+            }
+            let n = us.len() as u32;
+            for y in 0..vs.len() as u32 - 1 {
+                for x in 0..n - 1 {
+                    let i = y * n + x;
+                    mesh.indices
+                        .extend([i, i + 1, i + n + 1, i, i + n + 1, i + n]);
+                }
+            }
         }
-        for i in 0..N {
-            mesh.indices.extend([0, 1 + i, 1 + (i + 1) % N]);
+        BlurShape::Ellipse => {
+            add(0.0, 0.0, 1.0);
+            // From the edge inwards.
+            let rings = if feather > 0.0 { SOFT_STEPS + 1 } else { 1 };
+            for ring in 0..rings {
+                let r = 1.0 - feather * ring as f64 / SOFT_STEPS as f64;
+                let shows = feather_alpha(shape, feather, r, 0.0, aspect);
+                for i in 0..ROUND {
+                    let a = i as f64 / ROUND as f64 * std::f64::consts::TAU;
+                    add(r * a.cos(), r * a.sin(), shows);
+                }
+            }
+            let at = |ring: usize, i: usize| (1 + ring * ROUND + i % ROUND) as u32;
+            for i in 0..ROUND {
+                for ring in 0..rings - 1 {
+                    let (a, b) = (at(ring, i), at(ring, i + 1));
+                    let (c, d) = (at(ring + 1, i), at(ring + 1, i + 1));
+                    mesh.indices.extend([a, b, d, a, d, c]);
+                }
+                mesh.indices
+                    .extend([0, at(rings - 1, i), at(rings - 1, i + 1)]);
+            }
         }
-    } else {
-        for p in [
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-        ] {
-            add(p);
-        }
-        mesh.indices.extend([0, 1, 2, 0, 2, 3]);
     }
-    Shape::mesh(mesh)
+    mesh
 }
 
 impl Canvas {
@@ -257,7 +310,7 @@ impl Canvas {
             let OverlayKind::Blur {
                 shape,
                 strength,
-                feather: _,
+                feather,
             } = o.kind
             else {
                 continue;
@@ -267,11 +320,11 @@ impl Canvas {
                 && let Some(b) = self.blur_texture(&ctx, o, strength, frame, t)
             {
                 let covers = b.covers;
-                painter.add(textured(
-                    &b.texture,
+                painter.add(Shape::mesh(soft_shape(
+                    b.texture.id(),
                     on_screen,
-                    shape == BlurShape::Ellipse,
-                    Color32::WHITE.gamma_multiply(opacity),
+                    (shape, feather),
+                    opacity,
                     |p| {
                         let (x, y) = map.to_frame(p);
                         pos2(
@@ -279,11 +332,23 @@ impl Canvas {
                             (y as f32 - covers.top()) / covers.height(),
                         )
                     },
-                ));
+                )));
             }
         }
-        for o in s.doc.edit.overlays.iter() {
-            draw_text(&painter, o, t, rect, s.families);
+        self.texts.retain(|id, _| ids.contains(id));
+        // All laid out before the first is drawn: each may add letters to the font atlas, and
+        // a copy of it has to have them all.
+        let texts: Vec<_> = s
+            .doc
+            .edit
+            .overlays
+            .iter()
+            .filter(|o| matches!(o.kind, OverlayKind::Text { .. }) && o.opacity_at(t) > 0.0)
+            .map(|o| (o, text_layout(&painter, o, t, rect, s.families)))
+            .collect();
+        let mut atlas = None;
+        for (o, layout) in texts {
+            self.draw_text(&painter, o, t, rect, layout, &mut atlas);
         }
 
         if s.frame.is_none() {
@@ -308,6 +373,96 @@ impl Canvas {
             self.draw_selection(ui, map, t, s);
         }
         began
+    }
+
+    /// `atlas`: egui's font atlas, copied at most once per frame.
+    fn draw_text(
+        &mut self,
+        painter: &egui::Painter,
+        o: &Overlay,
+        t: f64,
+        picture: Rect,
+        (galley, rect, points): (Arc<egui::Galley>, Rect, f32),
+        atlas: &mut Option<ColorImage>,
+    ) {
+        let OverlayKind::Text {
+            text,
+            background,
+            outline,
+            shadow,
+            ..
+        } = &o.kind
+        else {
+            return;
+        };
+        let opacity = o.opacity_at(t) as f32;
+        if text.trim().is_empty() || opacity <= 0.0 {
+            return;
+        }
+        let look = Look {
+            background: *background,
+            outline: *outline,
+            shadow: *shadow,
+        };
+        // Centred rows are laid out around x = 0.
+        let origin = rect.center_top();
+        if look.plain() {
+            painter.add(
+                egui::epaint::TextShape::new(origin, galley, Color32::WHITE)
+                    .with_opacity_factor(opacity),
+            );
+            return;
+        }
+        let ctx = painter.ctx();
+        let ppp = ctx.pixels_per_point();
+        // The middle of a text is always in the picture, so no more than this can show.
+        let most = ctx.input(|i| i.max_texture_side) as i32 / 4;
+        let reach = [picture.width(), picture.height()].map(|v| ((v * ppp) as i32).min(most));
+        let fresh = self
+            .texts
+            .get(&o.id)
+            .is_some_and(|c| Arc::ptr_eq(&c.galley, &galley) && c.look == look && c.reach == reach);
+        if !fresh {
+            let atlas = atlas.get_or_insert_with(|| ctx.fonts(|f| f.image()));
+            let old = self.texts.remove(&o.id).and_then(|c| c.texture);
+            let drawn = caption::draw(&galley, atlas, points * ppp, look, reach);
+            let (at, texture) = match drawn {
+                Some(c) => {
+                    let texture = match old {
+                        Some(mut tex) => {
+                            tex.set(c.image, TextureOptions::LINEAR);
+                            tex
+                        }
+                        None => ctx.load_texture("text", c.image, TextureOptions::LINEAR),
+                    };
+                    (c.at, Some(texture))
+                }
+                None => ([0, 0], None),
+            };
+            let cached = CachedText {
+                galley,
+                look,
+                reach,
+                texture,
+                at,
+            };
+            self.texts.insert(o.id, cached);
+        }
+        if let Some(CachedText {
+            texture: Some(texture),
+            at,
+            ..
+        }) = self.texts.get(&o.id)
+        {
+            // On whole pixels, as egui places its text.
+            let min = origin.round_to_pixels(ppp) + vec2(at[0] as f32, at[1] as f32) / ppp;
+            painter.image(
+                texture.id(),
+                Rect::from_min_size(min, texture.resolution_vec2() / ppp),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE.gamma_multiply(opacity),
+            );
+        }
     }
 
     fn draw_selection(&self, ui: &egui::Ui, map: Mapping, t: f64, s: &Scene<'_>) {
@@ -620,32 +775,6 @@ fn text_layout(
     (galley, rect, points)
 }
 
-fn draw_text(painter: &egui::Painter, o: &Overlay, t: f64, picture: Rect, families: &Families) {
-    let OverlayKind::Text {
-        text, background, ..
-    } = &o.kind
-    else {
-        return;
-    };
-    let opacity = o.opacity_at(t) as f32;
-    if text.trim().is_empty() || opacity <= 0.0 {
-        return;
-    }
-    let (galley, rect, points) = text_layout(painter, o, t, picture, families);
-    if *background {
-        painter.rect_filled(
-            rect.expand(points * TEXT_PAD),
-            0.0,
-            Color32::from_black_alpha(128).gamma_multiply(opacity),
-        );
-    }
-    // Centred rows are laid out around x = 0.
-    painter.add(
-        egui::epaint::TextShape::new(rect.center_top(), galley, Color32::WHITE)
-            .with_opacity_factor(opacity),
-    );
-}
-
 fn dashed_rect(painter: &egui::Painter, r: Rect, color: Color32) {
     let path = [
         r.left_top(),
@@ -697,5 +826,59 @@ mod tests {
         assert!(m.to_screen(0.75, 1.0).distance(r.right_bottom()) < 0.01);
         let (x, y) = m.to_frame(m.to_screen(0.4, 0.9));
         assert!((x - 0.4).abs() < 1e-4 && (y - 0.9).abs() < 1e-4);
+    }
+
+    /// How much of the mesh shows at a point: its triangles, interpolated.
+    fn shows(mesh: &Mesh, p: Pos2) -> f32 {
+        let corner = |i: u32| &mesh.vertices[i as usize];
+        for t in mesh.indices.chunks(3) {
+            let [a, b, c] = [corner(t[0]), corner(t[1]), corner(t[2])];
+            let cross =
+                |o: Pos2, a: Pos2, b: Pos2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+            let whole = cross(a.pos, b.pos, c.pos);
+            if whole.abs() < 1e-6 {
+                continue;
+            }
+            let w = [
+                cross(p, b.pos, c.pos) / whole,
+                cross(p, c.pos, a.pos) / whole,
+                cross(p, a.pos, b.pos) / whole,
+            ];
+            if w.iter().all(|w| *w >= -1e-4) {
+                let alpha = |v: &Vertex| f32::from(v.color.a()) / 255.0;
+                return w[0] * alpha(a) + w[1] * alpha(b) + w[2] * alpha(c);
+            }
+        }
+        0.0
+    }
+
+    #[test]
+    fn soft_edges_follow_the_contract() {
+        let id = egui::TextureId::default();
+        for (w, h) in [(300.0, 100.0), (80.0, 200.0)] {
+            let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(w, h));
+            for shape in [BlurShape::Rect, BlurShape::Ellipse] {
+                for feather in [0.0, 0.05, 0.3, 1.0] {
+                    let m = soft_shape(id, rect, (shape, feather), 0.8, |p| p);
+                    assert!(m.is_valid());
+                    for i in 0..19 {
+                        for j in 0..19 {
+                            let (u, v) = (f64::from(i) / 9.5 - 0.95, f64::from(j) / 9.5 - 0.95);
+                            // Right at a hard edge of the circle the polygon is a little less.
+                            if feather == 0.0 && (u.hypot(v) - 1.0).abs() < 0.01 {
+                                continue;
+                            }
+                            let p = rect.center() + vec2(u as f32, v as f32) * rect.size() / 2.0;
+                            let want = feather_alpha(shape, feather, u, v, f64::from(w / h)) * 0.8;
+                            let got = f64::from(shows(&m, p));
+                            assert!(
+                                (got - want).abs() < 0.03,
+                                "{shape:?} {feather} at {u:.2},{v:.2}: {got} {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

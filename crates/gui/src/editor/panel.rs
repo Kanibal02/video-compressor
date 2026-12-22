@@ -5,8 +5,10 @@ use super::model::{self, Snap, fmt_len, fmt_time, overlay_name, set_key, zoom_ke
 use super::{Editor, Item, SPLIT_HINT, full_width};
 use crate::theme;
 use crate::widgets::{Segment, card, check, hint, segmented, tip};
-use egui::{Align, Button, Color32, RichText, Sense, Slider, Stroke, TextEdit, vec2};
-use vidcomp_core::{BlurShape, MAX_ZOOM, OverlayKind, PosKey, Span, blur_radius};
+use egui::{Align, Align2, Button, Color32, RichText, Sense, Slider, Stroke, TextEdit, vec2};
+use vidcomp_core::{
+    BlurShape, MAX_ZOOM, OverlayKind, PosKey, Span, TextOutline, TextShadow, blur_radius,
+};
 use vidcomp_player::Seek;
 
 const SWATCHES: [[u8; 3]; 6] = [
@@ -18,6 +20,44 @@ const SWATCHES: [[u8; 3]; 6] = [
     [100, 180, 255],
 ];
 
+const KEEP_QUALITY: &str = "Effects can't be added without encoding again. This does it at such \
+                            high quality that you won't see a difference, with no size limit. \
+                            The file can get as large as the original or larger.";
+
+/// How soft the edges of a new blur are.
+const FEATHER: f64 = 0.3;
+/// The effects' list scrolls beyond this many lines; fewer in a low window.
+const LIST_ROWS: f32 = 5.5;
+const LIST_ROWS_LOW: f32 = 2.5;
+const LIST_ROW: f32 = 25.0;
+const LIST_GAP: f32 = 3.0;
+
+/// The outline and shadow a text gets when they are switched on: at first something that
+/// looks right, later what the last text had.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextStyle {
+    pub outline: TextOutline,
+    pub shadow: TextShadow,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            outline: TextOutline {
+                width: 0.06,
+                color: [0, 0, 0],
+            },
+            shadow: TextShadow {
+                dx: 0.06,
+                dy: 0.06,
+                softness: 0.06,
+                color: [0, 0, 0],
+                opacity: 0.7,
+            },
+        }
+    }
+}
+
 /// Which way a key button goes.
 #[derive(Clone, Copy)]
 enum KeyMove {
@@ -28,6 +68,7 @@ enum KeyMove {
 
 impl Editor {
     pub(super) fn panel(&mut self, ui: &mut egui::Ui, parts: &[Span]) {
+        self.low = ui.available_height() < 300.0;
         egui::ScrollArea::vertical()
             .id_salt("editor panel scroll")
             .auto_shrink([false, false])
@@ -42,6 +83,7 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().button_padding.x = 8.0;
+                        ui.spacing_mut().item_spacing.y = 5.0;
                         card(ui, "Save as", |ui| self.save_as(ui, parts));
                         card(ui, "Cut", |ui| self.cuts(ui));
                         card(ui, "Effects", |ui| self.effects(ui));
@@ -74,46 +116,44 @@ impl Editor {
 
     fn save_as(&mut self, ui: &mut egui::Ui, parts: &[Span]) {
         let effects = self.doc.stored_edit().has_effects();
-        let lossless = self.doc.edit.lossless && !effects;
-        let why = if effects {
-            "Not possible with effects: text, blur and zoom change the picture, so it has to \
-             be compressed. Remove them to use this."
+        let keep = self.doc.edit.lossless;
+        let second = if effects {
+            Segment {
+                value: true,
+                label: "Keep quality",
+                tooltip: KEEP_QUALITY,
+                enabled: true,
+            }
         } else {
-            "Copy the video as it is. Very fast, no quality loss."
+            Segment {
+                value: true,
+                label: "Cut only",
+                tooltip: "Copy the video as it is. Very fast, no quality loss.",
+                enabled: true,
+            }
         };
         // In a row: the options follow the layout around them.
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 7.0;
-            let picked = segmented(
-                ui,
-                Some(lossless),
-                &[
-                    Segment {
-                        value: false,
-                        label: "Cut + compress",
-                        tooltip: "Compress with the settings of the queue",
-                        enabled: true,
-                    },
-                    Segment {
-                        value: true,
-                        label: "Cut only",
-                        tooltip: why,
-                        enabled: !effects,
-                    },
-                ],
-            );
-            if let Some(v) = picked {
+            let compress = Segment {
+                value: false,
+                label: "Cut + compress",
+                tooltip: "Compress with the settings of the queue",
+                enabled: true,
+            };
+            if let Some(v) = segmented(ui, Some(keep), &[compress, second]) {
                 self.doc.edit.lossless = v;
             }
         });
-        if !lossless {
+        if !keep {
             hint(
                 ui,
                 "Exact to the frame, compressed to your target size and settings.",
             );
-            if effects {
-                hint(ui, "\"Cut only\" needs a video without effects.");
-            }
+            return;
+        }
+        if effects {
+            hint(ui, KEEP_QUALITY);
             return;
         }
         hint(
@@ -250,7 +290,7 @@ impl Editor {
         let blur = |shape| OverlayKind::Blur {
             shape,
             strength: 0.5,
-            feather: 0.0,
+            feather: FEATHER,
         };
         let mut add = None;
         let half = vec2((ui.available_width() - 6.0) / 2.0, 28.0);
@@ -285,7 +325,8 @@ impl Editor {
                     bold: false,
                     background: false,
                     font: None,
-                    outline: None,
+                    // Plain white can't be read on a bright video.
+                    outline: Some(self.style.outline),
                     shadow: None,
                 });
             }
@@ -325,9 +366,22 @@ impl Editor {
             return;
         }
         ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.y = LIST_GAP;
+        let most = if self.low { LIST_ROWS_LOW } else { LIST_ROWS };
+        egui::ScrollArea::vertical()
+            .id_salt("effects list")
+            .max_height(most * (LIST_ROW + LIST_GAP))
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.effect_rows(ui, rows, t));
+    }
+
+    fn effect_rows(&mut self, ui: &mut egui::Ui, rows: Vec<(Item, String)>, t: f64) {
         for (item, name) in rows {
             let selected = self.selection.item() == Some(item);
             let (r, remove) = list_row(ui, &name, selected, "Remove (Delete)");
+            if selected && self.selection.changed {
+                r.scroll_to_me(None);
+            }
             if r.clicked() {
                 self.selection.select(Some(item));
                 // Go to where it can be seen.
@@ -345,18 +399,51 @@ impl Editor {
         }
     }
 
+    /// Everything about a blur or text. Without the height for all of it, when it shows and how
+    /// it moves is a page of its own.
     fn overlay(&mut self, ui: &mut egui::Ui, id: u32) {
+        let item = Item::Overlay(id);
+        // A new text wants its field.
+        self.time_page &= !self.focus_text;
+        if self.low {
+            let page = |value, label, tooltip| Segment {
+                value,
+                label,
+                tooltip,
+                enabled: true,
+            };
+            let picked = ui.horizontal(|ui| {
+                let pages = [
+                    page(false, "Look", "What it looks like"),
+                    page(true, "Time", "When it shows, fades and keyframes"),
+                ];
+                segmented(ui, Some(self.time_page), &pages)
+            });
+            self.time_page = picked.inner.unwrap_or(self.time_page);
+        }
+        if !(self.low && self.time_page) {
+            self.look(ui, id);
+        }
+        if !self.low || self.time_page {
+            self.visible(ui, item);
+            self.fade_sliders(ui, item, ["Fade in", "Fade out"]);
+            self.movement(ui, item);
+        }
+        self.overlay_buttons(ui, item);
+    }
+
+    fn look(&mut self, ui: &mut egui::Ui, id: u32) {
         let height = f64::from(self.info.height.max(1));
         let focus = std::mem::take(&mut self.focus_text);
         let Some(o) = self.doc.overlay_mut(id) else {
             return;
         };
-        let fonts = &mut self.fonts;
+        let (fonts, style) = (&mut self.fonts, &mut self.style);
         match &mut o.kind {
             OverlayKind::Blur {
                 shape,
                 strength,
-                feather: _,
+                feather,
             } => {
                 let picked = ui.horizontal(|ui| {
                     segmented(
@@ -381,13 +468,17 @@ impl Editor {
                 if let Some(s) = picked.inner {
                     *shape = s;
                 }
-                let r = slider(ui, "Strength", strength, 0.0..=1.0, |v| {
-                    format!("{:.0}%", v * 100.0)
-                });
+                let r = slider(ui, "Strength", strength, 0.0..=1.0, percent);
                 r.on_hover_text(format!(
                     "Blurs over about {:.0} pixels of the video",
                     blur_radius(*strength, height)
                 ));
+                let r = slider(ui, "Soft edges", feather, 0.0..=1.0, percent);
+                crate::probe_ui!(ui, r, "ed_feather");
+                r.on_hover_text(
+                    "How gradually it begins at the edges: 0% is a hard edge, at 100% only the \
+                     middle is fully blurred",
+                );
             }
             OverlayKind::Text {
                 text,
@@ -396,8 +487,8 @@ impl Editor {
                 bold,
                 background,
                 font,
-                outline: _,
-                shadow: _,
+                outline,
+                shadow,
             } => {
                 let r = ui.add(
                     TextEdit::multiline(text)
@@ -422,39 +513,30 @@ impl Editor {
                     ui.label(RichText::new("Font").color(theme::MUTED));
                     fonts.picker(ui, font);
                 });
-                slider(ui, "Size", size, 0.02..=0.4, |v| {
-                    format!("{:.0}%", v * 100.0)
-                })
-                .on_hover_text("Font size as a share of the picture's height");
+                slider(ui, "Size", size, 0.02..=0.4, percent)
+                    .on_hover_text("Font size as a share of the picture's height");
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    for c in SWATCHES {
-                        if swatch(ui, c, *color == c) {
-                            *color = c;
-                        }
-                    }
-                    ui.spacing_mut().interact_size = vec2(30.0, 20.0);
-                    ui.color_edit_button_srgb(color)
-                        .on_hover_text("Any other colour");
+                    colours(ui, color, 20.0);
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     check(ui, bold, "Bold");
                     check(ui, background, "Dark box behind");
                 });
+                outline_controls(ui, outline, &mut style.outline);
+                shadow_controls(ui, shadow, &mut style.shadow);
             }
         }
-        let item = Item::Overlay(id);
         if let Some(o) = self.doc.overlay_mut(id) {
-            let r = slider(ui, "Opacity", &mut o.opacity, 0.0..=1.0, |v| {
-                format!("{:.0}%", v * 100.0)
-            });
+            let r = slider(ui, "Opacity", &mut o.opacity, 0.0..=1.0, percent);
             crate::probe_ui!(ui, r, "ed_opacity");
             r.on_hover_text("How much of it shows: 100% fully, 0% not at all");
         }
-        self.visible(ui, item);
-        self.fade_sliders(ui, item, ["Fade in", "Fade out"]);
-        self.movement(ui, item);
+    }
+
+    /// Duplicate, Split and Delete.
+    fn overlay_buttons(&mut self, ui: &mut egui::Ui, item: Item) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let third = vec2((ui.available_width() - 12.0) / 3.0, 28.0);
@@ -750,7 +832,7 @@ fn early_text(s: Snap, parts: usize) -> String {
 
 /// A selectable line with an x at its end. Returns the line and whether x was clicked.
 fn list_row(ui: &mut egui::Ui, text: &str, selected: bool, x_hint: &str) -> (egui::Response, bool) {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), LIST_ROW), Sense::click());
     let x_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - 26.0, rect.top()), rect.max);
     let x = ui.interact(x_rect, r.id.with("x"), Sense::click());
     let (fill, line) = if selected {
@@ -798,7 +880,121 @@ fn list_row(ui: &mut egui::Ui, text: &str, selected: bool, x_hint: &str) -> (egu
     (r, clicked)
 }
 
-/// A labelled slider over the panel's width, with its value in words.
+/// A check box that switches an outline or shadow on, with its colours beside it.
+fn switch(ui: &mut egui::Ui, on: bool, name: &str, color: &mut [u8; 3]) -> bool {
+    let mut now = on;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let r = check(ui, &mut now, name);
+        crate::probe_ui!(ui, r, "ed_text:{name}");
+        if on {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                colours(ui, color, 17.0);
+            });
+        }
+    });
+    now
+}
+
+/// `last` is what it had, for the next time it is switched on.
+fn outline_controls(ui: &mut egui::Ui, outline: &mut Option<TextOutline>, last: &mut TextOutline) {
+    let mut o = outline.unwrap_or(*last);
+    let on = switch(ui, outline.is_some(), "Outline", &mut o.color);
+    if outline.is_some() {
+        let r = slider(ui, "Thickness", &mut o.width, 0.01..=0.2, percent);
+        crate::probe_ui!(ui, r, "ed_outline:width");
+        r.on_hover_text("How far it reaches out from the letters, as a share of their size");
+        *last = o;
+        ui.add_space(3.0);
+    }
+    *outline = on.then_some(o);
+}
+
+fn shadow_controls(ui: &mut egui::Ui, shadow: &mut Option<TextShadow>, last: &mut TextShadow) {
+    let mut s = shadow.unwrap_or(*last);
+    let on = switch(ui, shadow.is_some(), "Shadow", &mut s.color);
+    if shadow.is_some() {
+        let (mut distance, mut angle) = polar(s.dx, s.dy);
+        let before = (distance, angle);
+        ui.horizontal(|ui| {
+            let r = dial(ui, &mut angle);
+            crate::probe_ui!(ui, r, "ed_shadow:direction");
+            r.on_hover_text("Where the shadow falls: drag the dot around");
+            ui.vertical(|ui| {
+                let r = slider(ui, "Distance", &mut distance, 0.0..=0.4, percent);
+                crate::probe_ui!(ui, r, "ed_shadow:distance");
+                r.on_hover_text("How far away it falls, as a share of the letters' size");
+                let r = slider(ui, "Softness", &mut s.softness, 0.0..=0.3, percent);
+                crate::probe_ui!(ui, r, "ed_shadow:softness");
+            });
+        });
+        let r = slider(ui, "Strength", &mut s.opacity, 0.0..=1.0, percent);
+        crate::probe_ui!(ui, r, "ed_shadow:opacity");
+        r.on_hover_text("How dark it is: 100% hides what is behind it");
+        if (distance, angle) != before {
+            (s.dx, s.dy) = offset(distance, angle);
+        }
+        *last = s;
+    }
+    *shadow = on.then_some(s);
+}
+
+/// The shortest shadow distance: with none at all its direction would be forgotten.
+const NO_DISTANCE: f64 = 1e-4;
+
+/// Distance and direction (radians, clockwise from the right) of a shadow.
+fn polar(dx: f64, dy: f64) -> (f64, f64) {
+    (dx.hypot(dy), dy.atan2(dx))
+}
+
+fn offset(distance: f64, angle: f64) -> (f64, f64) {
+    let d = distance.max(NO_DISTANCE);
+    (d * angle.cos(), d * angle.sin())
+}
+
+/// A round control for a direction. Snaps to the eight main ones.
+fn dial(ui: &mut egui::Ui, angle: &mut f64) -> egui::Response {
+    let (rect, mut r) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::click_and_drag());
+    let c = rect.center();
+    if r.is_pointer_button_down_on()
+        && let Some(p) = r.interact_pointer_pos()
+        && p.distance(c) > 3.0
+    {
+        let new = snap_angle(f64::from((p - c).angle()));
+        if new != *angle {
+            *angle = new;
+            r.mark_changed();
+        }
+    }
+    let v = *ui.style().interact(&r);
+    let p = ui.painter();
+    p.circle(c, 20.0, theme::FIELD, Stroke::new(1.0, v.bg_stroke.color));
+    for i in 0..8 {
+        let d = egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+        p.line_segment([c + d * 16.0, c + d * 18.0], Stroke::new(1.0, theme::FAINT));
+    }
+    let dot = c + egui::Vec2::angled(*angle as f32) * 13.0;
+    p.line_segment([c, dot], Stroke::new(2.0, theme::ACCENT));
+    p.circle(dot, 4.5, Color32::WHITE, Stroke::new(1.0, theme::ACCENT));
+    r
+}
+
+/// The nearest of the eight main directions, when it is within six degrees.
+fn snap_angle(a: f64) -> f64 {
+    let step = std::f64::consts::FRAC_PI_4;
+    let near = (a / step).round() * step;
+    if (a - near).abs() < 6f64.to_radians() {
+        near
+    } else {
+        a
+    }
+}
+
+fn percent(v: f64) -> String {
+    format!("{:.0}%", v * 100.0)
+}
+
+/// A labelled slider over the panel's width, with its value in words behind it.
 fn slider(
     ui: &mut egui::Ui,
     label: &str,
@@ -806,26 +1002,65 @@ fn slider(
     range: std::ops::RangeInclusive<f64>,
     show: impl Fn(f64) -> String,
 ) -> egui::Response {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(label).color(theme::MUTED));
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(show(*value)).color(theme::TEXT_BRIGHT));
-            });
-        });
-        ui.spacing_mut().slider_width = ui.available_width();
-        ui.add(
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let cell = |ui: &mut egui::Ui, w: f32, side: Align2, text: String, color: Color32| {
+            let h = ui.spacing().interact_size.y;
+            let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let font = egui::FontId::proportional(theme::BODY - 0.5);
+            let at = side.pos_in_rect(&rect);
+            ui.painter().text(at, side, text, font, color);
+        };
+        cell(
+            ui,
+            66.0,
+            Align2::LEFT_CENTER,
+            label.to_owned(),
+            theme::MUTED,
+        );
+        ui.spacing_mut().slider_width = (ui.available_width() - 46.0).max(30.0);
+        let r = ui.add(
             Slider::new(value, range)
                 .show_value(false)
                 .trailing_fill(true),
-        )
+        );
+        cell(
+            ui,
+            40.0,
+            Align2::RIGHT_CENTER,
+            show(*value),
+            theme::TEXT_BRIGHT,
+        );
+        r
     })
     .inner
 }
 
-fn swatch(ui: &mut egui::Ui, c: [u8; 3], selected: bool) -> bool {
-    let (rect, r) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+/// A few colours to pick from, and one for any other. In the order of the layout.
+fn colours(ui: &mut egui::Ui, color: &mut [u8; 3], size: f32) {
+    let other = |ui: &mut egui::Ui, color: &mut [u8; 3]| {
+        ui.spacing_mut().interact_size = vec2(size + 8.0, size);
+        ui.color_edit_button_srgb(color)
+            .on_hover_text("Any other colour");
+    };
+    let backwards = ui.layout().prefer_right_to_left();
+    if backwards {
+        other(ui, color);
+    }
+    let n = SWATCHES.len();
+    for i in 0..n {
+        let c = SWATCHES[if backwards { n - 1 - i } else { i }];
+        if swatch(ui, c, *color == c, size) {
+            *color = c;
+        }
+    }
+    if !backwards {
+        other(ui, color);
+    }
+}
+
+fn swatch(ui: &mut egui::Ui, c: [u8; 3], selected: bool, size: f32) -> bool {
+    let (rect, r) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let line = if selected {
         Stroke::new(2.0, theme::ACCENT_HOVER)
     } else {
@@ -839,4 +1074,34 @@ fn swatch(ui: &mut egui::Ui, c: [u8; 3], selected: bool) -> bool {
         egui::StrokeKind::Outside,
     );
     r.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shadow_has_a_direction_and_a_distance() {
+        let s = TextStyle::default().shadow;
+        let (d, a) = polar(s.dx, s.dy);
+        // Down and to the right.
+        assert!((a - std::f64::consts::FRAC_PI_4).abs() < 1e-9 && d > 0.05);
+        let (x, y) = offset(d, a);
+        assert!((x - s.dx).abs() < 1e-9 && (y - s.dy).abs() < 1e-9);
+        // Moved right under the letters it still knows where it was.
+        for angle in [-2.0, 0.5, 3.0] {
+            let (x, y) = offset(0.0, angle);
+            let (d, a) = polar(x, y);
+            assert!((a - angle).abs() < 1e-9);
+            assert_eq!(percent(d), "0%");
+        }
+    }
+
+    #[test]
+    fn the_dial_snaps_to_the_main_directions() {
+        let deg = |d: f64| snap_angle(d.to_radians()).to_degrees();
+        assert!((deg(42.0) - 45.0).abs() < 1e-9);
+        assert!((deg(-93.0) + 90.0).abs() < 1e-9);
+        assert!((deg(60.0) - 60.0).abs() < 1e-9);
+    }
 }

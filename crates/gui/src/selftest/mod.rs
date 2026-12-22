@@ -183,6 +183,8 @@ pub enum Cmd {
     LoadEdit,
     /// Moves the editor's playhead to this many milliseconds.
     SeekMs(u32),
+    /// Logs how long the editor took to draw its frames since the last time.
+    LogTimes(&'static str),
     /// Logs where a widget is, in pixels of the window.
     LogRect(&'static str),
 }
@@ -214,6 +216,8 @@ enum Step {
     ExpectShown(&'static str, bool),
     /// The widget is enabled (`true`) or disabled.
     ExpectEnabled(&'static str, bool),
+    /// Leaves out the next steps unless the widget is drawn.
+    Unless(&'static str, usize),
     /// Give the widget keyboard focus (as if tabbed to); `probe_ui!` widgets only.
     Focus(&'static str),
     /// The widget has keyboard focus.
@@ -529,6 +533,7 @@ impl SelfTest {
             "editor_bars" => editor::bars_script(false),
             "editor_bars_real" => editor::bars_script(true),
             "editor_drags_real" => editor::drags_script(),
+            "editor_times_real" => editor::times_script(),
             "editor_compare_real" => editor::compare_script(),
             "gpulost" => fixes::gpu_lost_script(),
             "panic" => fixes::panic_script(),
@@ -740,6 +745,11 @@ impl SelfTest {
                         log::info!("CHECK ok: '{w}' shown={want}");
                     } else {
                         cmds.push(Cmd::Fail(format!("'{w}' shown should be {want}")));
+                    }
+                }
+                Step::Unless(w, steps) => {
+                    if probed(ctx, w).is_none() {
+                        self.next += steps;
                     }
                 }
                 Step::Focus(w) => match probed(ctx, w).and_then(|p| p.id) {
