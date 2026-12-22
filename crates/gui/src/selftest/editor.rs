@@ -442,3 +442,226 @@ pub fn bars_script(real: bool) -> Vec<Step> {
     ]);
     s
 }
+
+/// Drags at `y` of the first row, from one second to another, with Alt or without.
+fn drag_row(from: f32, to: f32, y: f32, m: Modifiers) -> Vec<Step> {
+    drag("ed_strip", [from / 20.0, y], [to / 20.0, y], m)
+}
+
+fn undo(times: usize) -> Vec<Step> {
+    (0..times)
+        .flat_map(|_| [Step::KeyTap(Key::Z, CTRL), wait(0.2)])
+        .collect()
+}
+
+/// Less common ways to work on the bars: keys dragged in time, Alt, bars pushed over the ends
+/// of the video, split with fades and keys, copies in a second editor, and undo after each.
+/// `VIDCOMP_SELFTEST_FILES`: a 20 s video, and a second one of another shape and length.
+pub fn drags_script() -> Vec<Step> {
+    /// Height of the keys' lane of the first row.
+    const KEYS: f32 = 1.27;
+    let mut s = vec![
+        wait(1.0),
+        Step::Do(Cmd::AddFiles),
+        Step::Until(Cond::AllReady, 60.0),
+        wait(0.5),
+    ];
+    s.extend(click("trim0"));
+    s.extend([wait(1.5), expect("view.editor", "true")]);
+
+    // A blur from 4 to 14 s that moves from 6 to 10 s.
+    s.extend(playhead(4.0));
+    s.extend(click("ed:+ Blur box"));
+    s.extend(drag_time(20.0, 14.0, ROW0));
+    s.extend(playhead(6.0));
+    s.extend(click("ed_keyframes"));
+    s.extend(playhead(10.0));
+    s.extend(drag("ed_video", [0.5, 0.5], [0.7, 0.6], NONE));
+    s.extend([
+        expect("editor./overlays/0/keys/0/t", "6.0"),
+        expect("editor./overlays/0/keys/1/t", "10.0"),
+    ]);
+    s.extend(shot("dr_keys"));
+
+    // A key dragged in time, and back with Undo.
+    s.extend(playhead(2.0));
+    s.extend(drag_row(10.0, 12.0, KEYS, NONE));
+    s.push(expect("editor./overlays/0/keys/1/t", "12.0"));
+    s.extend(undo(1));
+    s.push(expect("editor./overlays/0/keys/1/t", "10.0"));
+    // It can't pass its neighbour.
+    s.extend(drag_row(10.0, 3.0, KEYS, NONE));
+    s.push(Step::Do(Cmd::Expect(
+        "editor./overlays/0/keys/0/t",
+        "6.0",
+        true,
+    )));
+    s.extend(undo(1));
+    s.push(expect("editor./overlays/0/keys/1/t", "10.0"));
+    // A click on it goes there.
+    s.extend(drag_row(10.0, 10.0, KEYS, NONE));
+    s.push(expect("editor.time", "\"0:10.000\""));
+
+    // Next to the playhead the bar's end snaps, with Alt it doesn't.
+    s.extend(playhead(12.0));
+    s.extend(drag_row(14.0, 12.1, ROW0, Modifiers::ALT));
+    s.push(Step::Do(Cmd::Expect(
+        "editor./overlays/0/span/end",
+        "12.0",
+        false,
+    )));
+    s.extend(undo(1));
+    s.extend(drag_row(14.0, 12.1, ROW0, NONE));
+    s.push(expect("editor./overlays/0/span/end", "12.0"));
+    s.extend(undo(1));
+    s.push(expect("editor./overlays/0/span/end", "14.0"));
+
+    // Pushed over the start and the end it keeps its length.
+    s.extend(drag_row(8.0, -0.5, ROW0, NONE));
+    s.extend([
+        expect("editor./overlays/0/span/start", "0.0"),
+        expect("editor./overlays/0/span/end", "10.0"),
+        expect("editor./overlays/0/keys/1/t", "6.0"),
+    ]);
+    s.extend(undo(1));
+    s.extend(drag_row(8.0, 20.4, ROW0, NONE));
+    s.extend([
+        expect("editor./overlays/0/span/start", "10.0"),
+        expect("editor./overlays/0/span/end", "20.0"),
+    ]);
+    s.extend(undo(1));
+    s.push(expect("editor./overlays/0/span/start", "4.0"));
+
+    // Fades of about 2 s; a bar made shorter than them shortens them.
+    for (handle, to) in [("ed_fade_in", 6.0), ("ed_fade_out", 12.0)] {
+        s.extend([
+            Step::MoveAt(handle, [0.5, 0.5]),
+            wait(0.1),
+            Step::ButtonAtWith(handle, [0.5, 0.5], NONE, true),
+            wait(0.05),
+            Step::MoveAt("ed_strip", [to / 20.0, ROW0]),
+            wait(0.1),
+            Step::ButtonAtWith("ed_strip", [to / 20.0, ROW0], NONE, false),
+            wait(0.2),
+        ]);
+    }
+    s.extend(drag_row(14.0, 5.0, ROW0, NONE));
+    s.push(expect("editor./overlays/0/span/end", "5.0"));
+    s.extend(shot("dr_short"));
+    s.extend(undo(1));
+    s.push(expect("editor./overlays/0/span/end", "14.0"));
+
+    // Splitting inside a fade is refused; between the fades both halves keep their share.
+    s.extend(playhead(4.5));
+    s.extend(key(Key::S));
+    s.push(expect("editor.overlays", "1"));
+    s.extend(shot("dr_no_split"));
+    s.extend(playhead(8.0));
+    s.extend(shot("dr_whole"));
+    s.extend(key(Key::S));
+    s.extend([
+        expect("editor.overlays", "2"),
+        expect("editor./overlays/0/fade_out", "0.0"),
+        expect("editor./overlays/1/fade_in", "0.0"),
+        expect("editor./overlays/1/span/start", "8.0"),
+    ]);
+    s.extend(shot("dr_halves"));
+    s.extend(undo(1));
+    s.push(expect("editor.overlays", "1"));
+
+    // Copied, and pasted where the clipboard is empty; undone, a new effect starts afresh.
+    s.extend(drag_row(9.0, 9.0, ROW0, NONE));
+    s.extend([Step::Copy, wait(0.2)]);
+    s.extend(playhead(16.0));
+    s.extend([
+        Step::PasteNothing,
+        wait(0.2),
+        expect("editor.overlays", "2"),
+        expect("editor./overlays/1/span/end", "20.0"),
+        expect("editor./overlays/1/keys/1/t", "22.0"),
+    ]);
+    s.extend(undo(1));
+    s.push(expect("editor.overlays", "1"));
+    s.extend(click("ed:+ Blur circle"));
+    s.extend(playhead(18.0));
+    s.extend(drag("ed_video", [0.5, 0.5], [0.6, 0.6], NONE));
+    // Without keyframes it has only been moved.
+    s.push(expect("editor./overlays/1/keys/1", "null"));
+    s.extend(undo(2));
+    s.push(expect("editor.overlays", "1"));
+
+    // Zoomed in: the middle button moves the view, and it follows the playhead.
+    s.extend(playhead(10.0));
+    for _ in 0..3 {
+        s.extend(click("ed_timeline:+"));
+    }
+    s.extend(shot("dr_zoomed"));
+    s.extend([
+        Step::MoveAt("ed_strip", [0.5, 0.4]),
+        wait(0.1),
+        Step::Button("ed_strip", egui::PointerButton::Middle, NONE, true),
+        wait(0.1),
+        Step::MoveAt("ed_strip", [0.9, 0.4]),
+        wait(0.1),
+        Step::Button("ed_strip", egui::PointerButton::Middle, NONE, false),
+        wait(0.2),
+        expect("editor.time", "\"0:10.000\""),
+        Step::Do(Cmd::LogRect("ed_strip")),
+    ]);
+    s.extend(shot("dr_panned"));
+    s.extend(key(Key::End));
+    s.extend(shot("dr_followed"));
+
+    // Into the second video.
+    s.extend(click("ed:Done"));
+    s.extend([wait(0.5), expect("view.editor", "false")]);
+    s.extend(click("trim1"));
+    s.extend([wait(1.5), expect("view.editor", "true")]);
+    s.extend([
+        Step::PasteNothing,
+        wait(0.3),
+        expect("editor.overlays", "1"),
+    ]);
+    s.extend(shot("dr_second"));
+    s.extend(click("ed:Done"));
+    s.push(wait(0.5));
+    s.extend([
+        Step::Do(Cmd::RequestClose),
+        wait(5.0),
+        Step::Do(Cmd::Fail("the window did not close".into())),
+    ]);
+    s
+}
+
+/// Shows the edit of `VIDCOMP_SELFTEST_EDIT` at the times `VIDCOMP_SELFTEST_TIMES` (ms), then
+/// compresses the video, so both can be laid side by side.
+pub fn compare_script() -> Vec<Step> {
+    let mut s = vec![
+        wait(1.0),
+        Step::Do(Cmd::AddFiles),
+        Step::Until(Cond::AllReady, 60.0),
+        wait(0.3),
+        Step::Do(Cmd::LoadEdit),
+        wait(0.3),
+    ];
+    s.extend(click("trim0"));
+    s.extend([wait(1.5), Step::Do(Cmd::LogRect("ed_video"))]);
+    let times = std::env::var("VIDCOMP_SELFTEST_TIMES").unwrap_or_default();
+    for ms in times.split(',').filter_map(|t| t.parse::<u32>().ok()) {
+        s.extend([Step::Do(Cmd::SeekMs(ms)), wait(0.8)]);
+        s.extend(shot(Box::leak(format!("cmp_{ms}").into_boxed_str())));
+    }
+    s.extend(key(Key::Escape));
+    s.extend([wait(0.3), expect("view.editor", "false")]);
+    s.extend(click("btn:Compress"));
+    s.extend([
+        Step::Until(Cond::Running, 10.0),
+        Step::Until(Cond::NotRunning, 120.0),
+        wait(0.5),
+        super::log("cmp_compressed"),
+        Step::Do(Cmd::RequestClose),
+        wait(5.0),
+        Step::Do(Cmd::Fail("the window did not close".into())),
+    ]);
+    s
+}

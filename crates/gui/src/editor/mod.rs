@@ -25,6 +25,7 @@ use egui::{
 use fonts::TextFonts;
 use icons::{Icon, icon_button};
 use model::{Busy, Doc, History, Snap, fmt_time};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -127,6 +128,12 @@ impl Selection {
         if gone {
             self.select(None);
         }
+        // Delete is for the effect again when its key moved away.
+        if let (Some(item), Some(t)) = (self.item, self.key)
+            && !doc.key_times(item).iter().any(|k| (k - t).abs() < 1e-6)
+        {
+            self.key = None;
+        }
         if self.cut.is_some_and(|i| i >= doc.edit.cuts.len()) {
             self.cut = None;
         }
@@ -145,6 +152,46 @@ impl Keyed {
             Item::Zoom => doc.edit.zoom.len(),
         };
         keys > 1 || self.0.contains(&item)
+    }
+}
+
+/// What Ctrl+C took: the effect, whether its keyframes were on, and the size of its video.
+type Copied = (Overlay, bool, (u32, u32));
+
+thread_local! {
+    /// Kept when the editor closes, so an effect can be taken to the next video. The Windows
+    /// clipboard stays as it is: what is on it may still be needed.
+    static COPIED: RefCell<Option<Copied>> = const { RefCell::new(None) };
+}
+
+/// Finds out about Ctrl+V. The window turns it into the clipboard's contents, so with nothing
+/// (usable) on the clipboard only letting go of the key is reported, without a press before.
+#[derive(Debug, Default)]
+struct PasteKey {
+    /// The key is down and dealt with.
+    held: bool,
+}
+
+impl PasteKey {
+    /// Whether to paste now: once for each time the key goes down, however long it is held.
+    fn pressed(&mut self, events: &[egui::Event]) -> bool {
+        use egui::Event;
+        let mut paste = false;
+        for e in events {
+            match e {
+                Event::Paste(_) | Event::PasteImage(_) => {
+                    paste |= !std::mem::replace(&mut self.held, true);
+                }
+                Event::Key {
+                    key: Key::V,
+                    pressed,
+                    ..
+                } => paste |= !std::mem::replace(&mut self.held, *pressed) && !pressed,
+                Event::WindowFocused(_) => self.held = false,
+                _ => {}
+            }
+        }
+        paste
     }
 }
 
@@ -183,8 +230,7 @@ pub struct Editor {
     timeline: Timeline,
     canvas: Canvas,
     fonts: TextFonts,
-    /// What Ctrl+C took, and whether its keyframes were on.
-    copied: Option<(Overlay, bool)>,
+    paste_key: PasteKey,
     volume: f32,
     muted: bool,
     notice: Option<(String, Instant)>,
@@ -239,7 +285,7 @@ impl Editor {
             pending: None,
             canvas: Canvas::default(),
             fonts: TextFonts::new(ctx, prefs.recent_fonts),
-            copied: None,
+            paste_key: PasteKey::default(),
             muted,
             notice: None,
             confirm: None,
@@ -402,8 +448,14 @@ impl Editor {
         }
     }
 
+    /// For a new effect: one that Undo removed may have left its number's switch on.
+    fn fresh(&mut self, item: Item) {
+        self.keyed.0.remove(&item);
+    }
+
     /// Selects a new copy, with the keyframes switch as it was on the original.
     fn select_copy(&mut self, id: u32, keyed: bool) {
+        self.fresh(Item::Overlay(id));
         if keyed {
             self.keyed.0.insert(Item::Overlay(id));
         }
@@ -430,21 +482,21 @@ impl Editor {
                 }
                 self.select_copy(second, keyed);
             }
+            None if self.doc.in_fade(id, self.mark()) => self.say(
+                "The effect is fading here. Split it where it shows fully, or remove the fade.",
+            ),
             None => self.say("Move the playhead onto the effect's bar to split it there."),
         }
     }
 
-    fn copy_selected(&mut self, ctx: &egui::Context) {
+    fn copy_selected(&mut self) {
         if let Some(id) = self.selected_overlay()
             && let Some(o) = self.doc.overlay(id)
         {
             let name = model::overlay_name(o);
-            self.copied = Some((o.clone(), self.keyed.on(&self.doc, Item::Overlay(id))));
-            // Ctrl+V only arrives when there is something on the clipboard. (Not in tests:
-            // the clipboard belongs to whoever uses the PC.)
-            if !crate::platform::is_dry_run() {
-                ctx.copy_text(name.clone());
-            }
+            let keyed = self.keyed.on(&self.doc, Item::Overlay(id));
+            let copied = (o.clone(), keyed, (self.info.width, self.info.height));
+            COPIED.set(Some(copied));
             self.say(format!(
                 "Copied \"{name}\". Ctrl+V puts it at the playhead."
             ));
@@ -452,10 +504,10 @@ impl Editor {
     }
 
     fn paste(&mut self) {
-        let Some((o, keyed)) = self.copied.clone() else {
+        let Some((o, keyed, size)) = COPIED.with_borrow(Clone::clone) else {
             return;
         };
-        let id = self.doc.paste(&o, self.mark(), &self.info);
+        let id = self.doc.paste(&o, size, self.mark(), &self.info);
         self.select_copy(id, keyed);
     }
 
@@ -560,6 +612,7 @@ impl Editor {
     }
 
     fn keys(&mut self, ui: &egui::Ui) -> Option<Outcome> {
+        let paste = ui.input(|i| self.paste_key.pressed(&i.events));
         if self.typing || self.popup {
             return None;
         }
@@ -575,16 +628,9 @@ impl Editor {
         if hit(Modifiers::COMMAND, Key::D) {
             self.duplicate_selected();
         }
-        // The window turns Ctrl+C and Ctrl+V into these.
-        let (copy, paste) = ui.input(|i| {
-            let has = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
-            (
-                has(|e| matches!(e, egui::Event::Copy)),
-                has(|e| matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_))),
-            )
-        });
-        if copy {
-            self.copy_selected(ui.ctx());
+        // What the window makes of Ctrl+C.
+        if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            self.copy_selected();
         }
         if paste {
             self.paste();
@@ -1103,6 +1149,10 @@ fn tip_at(r: Response, side: RectAlign, text: &str) -> Response {
 /// What the self-test can ask for.
 #[cfg(feature = "selftest")]
 impl Editor {
+    pub fn test_seek(&mut self, t: f64) {
+        self.seek(t, Seek::Exact);
+    }
+
     pub fn test_value(&self, key: &str) -> serde_json::Value {
         match key {
             "time" => fmt_time(self.now()).into(),
@@ -1134,6 +1184,7 @@ impl Editor {
             "pending" => self.pending.is_some().into(),
             "question" => self.confirm.is_some().into(),
             "playing" => self.player.is_playing().into(),
+            "view" => serde_json::json!(self.timeline.shown()),
             "volume" => ((f64::from(self.player.volume()) * 100.0).round() / 100.0).into(),
             "preview" => (self.player.frame().is_some() && self.player.error().is_none()).into(),
             _ => serde_json::Value::Null,
@@ -1149,4 +1200,32 @@ pub fn draw_scissors(painter: &egui::Painter, centre: egui::Pos2, color: egui::C
 /// Room for a button that must not grow the panel.
 fn full_width(ui: &egui::Ui) -> Vec2 {
     vec2(ui.available_width(), 28.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_v_pastes_once_with_and_without_a_clipboard() {
+        let v = |pressed| egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let text = || egui::Event::Paste("x".into());
+        let mut p = PasteKey::default();
+        // Held for a while with text on the clipboard, then let go.
+        assert!(p.pressed(&[text()]));
+        assert!(!p.pressed(&[text(), text()]));
+        assert!(!p.pressed(&[v(false)]));
+        // Nothing usable on the clipboard: only letting go is seen.
+        assert!(p.pressed(&[v(false)]));
+        // A plain V is no Ctrl+V.
+        assert!(!p.pressed(&[v(true)]));
+        assert!(!p.pressed(&[v(false)]));
+        assert!(p.pressed(&[text(), v(false)]));
+    }
 }

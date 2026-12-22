@@ -851,15 +851,22 @@ fn edit_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) -> bool {
         Some(_) if !hot => theme::ACCENT_TEXT,
         _ => theme::TEXT_BRIGHT,
     };
-    let icon = rect.left_center() + Vec2::new(15.0, 0.0);
-    crate::editor::draw_scissors(ui.painter(), icon, color);
     let font = FontId::proportional(theme::BODY - 0.5);
     let text = done.as_deref().unwrap_or("Edit");
-    let shown = elide_middle(ui, text, &font, rect.width() - 32.0);
+    let mut from = 27.0;
+    let mut shown = elide_middle(ui, text, &font, rect.width() - from - 5.0);
+    if shown != text {
+        // In a narrow window the words say more than the scissors.
+        from = 7.0;
+        shown = elide_middle(ui, text, &font, rect.width() - from - 5.0);
+    } else {
+        let icon = rect.left_center() + Vec2::new(15.0, 0.0);
+        crate::editor::draw_scissors(ui.painter(), icon, color);
+    }
     ui.painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
         .text(
-            rect.left_center() + Vec2::new(27.0, 0.0),
+            rect.left_center() + Vec2::new(from, 0.0),
             egui::Align2::LEFT_CENTER,
             shown.as_ref(),
             font,

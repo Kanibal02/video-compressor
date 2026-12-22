@@ -332,7 +332,7 @@ impl Frame<'_> {
         };
         let (x, mx) = axis(fw, bw, |k| k.x);
         let (y, my) = axis(fh, bh, |k| k.y);
-        let sigma = fmt_fixed(blur_radius(strength, fh), 3);
+        let sigma = blur_radius(strength, fh);
         let on = span_enable(o.span, seg.start);
 
         let _ = write!(
@@ -351,7 +351,13 @@ impl Frame<'_> {
             );
         }
         let _ = write!(chain, "crop={bw}:{bh}:'{x}+{mx}':'{y}+{my}'");
-        let gblur = format!("gblur=sigma={sigma}:steps=3:{on}");
+        // The chroma planes have half the size, so half the radius there: with the same one,
+        // colours would run twice as far as the preview shows.
+        let gblur = format!(
+            "gblur=sigma={}:steps=3:planes=1:{on},gblur=sigma={}:steps=3:planes=6:{on}",
+            fmt_fixed(sigma, 3),
+            fmt_fixed(sigma / 2.0, 3)
+        );
         // Less than fully visible: the result is mixed with the sharp box once more.
         let opacity = opacity_expr(o, seg, "T");
         let done = if opacity.is_some() { "r" } else { "p" };
@@ -1244,11 +1250,12 @@ mod tests {
             frame(&edit).effects(&mut chain, Span::new(0.0, 10.0), "s0");
             chain
         };
-        // As in the first version of the editor.
+        // As cheap as it can be.
         assert_eq!(
             chain(overlay(BLUR)),
             ",format=yuv420p,split[s0b0m][s0b0c];[s0b0c]crop=960:540:'2*round(240.000000)+0':\
-             '2*round(135.000000)+0',gblur=sigma=23.760:steps=3:\
+             '2*round(135.000000)+0',gblur=sigma=23.760:steps=3:planes=1:\
+             enable='gte(t,0.999500)*lt(t,7.999500)',gblur=sigma=11.880:steps=3:planes=6:\
              enable='gte(t,0.999500)*lt(t,7.999500)'[s0b0p];[s0b0m][s0b0p]overlay=\
              x='2*round(240.000000)':y='2*round(135.000000)':format=yuv420:\
              enable='gte(t,0.999500)*lt(t,7.999500)',format=yuv420p"

@@ -110,6 +110,42 @@ impl App {
                     }
                     None => self.check(Err("no GPU device (CPU host?)".into())),
                 },
+                Cmd::LoadEdit => {
+                    let edit = std::env::var("VIDCOMP_SELFTEST_EDIT")
+                        .map_err(|e| e.to_string())
+                        .and_then(|p| std::fs::read_to_string(p).map_err(|e| e.to_string()))
+                        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()));
+                    let result = match (edit, self.rows.first()) {
+                        (Ok(e), Some(j)) => {
+                            let e = std::sync::Arc::new(e);
+                            match self.backend.set_edit(j.id, vidcomp_core::Trim::NONE, e) {
+                                true => Ok("the edit is set".to_owned()),
+                                false => Err("the edit was refused".to_owned()),
+                            }
+                        }
+                        (Err(e), _) => Err(format!("VIDCOMP_SELFTEST_EDIT: {e}")),
+                        (_, None) => Err("no row for the edit".to_owned()),
+                    };
+                    self.check(result);
+                }
+                Cmd::SeekMs(ms) => {
+                    if let Some(e) = &mut self.editor {
+                        e.test_seek(f64::from(ms) / 1000.0);
+                    }
+                }
+                Cmd::LogRect(name) => {
+                    let ppp = ctx.pixels_per_point();
+                    if let Some(p) = probed(ctx, name) {
+                        let r = p.rect * ppp;
+                        log::info!(
+                            "RECT {name} {} {} {} {}",
+                            r.left(),
+                            r.top(),
+                            r.width(),
+                            r.height()
+                        );
+                    }
+                }
                 Cmd::Panic => {
                     log::info!("selftest: panicking on the UI thread");
                     // The point of the test: the app must turn this into a clean crash.

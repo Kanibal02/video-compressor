@@ -179,6 +179,12 @@ pub enum Cmd {
     LoseGpu,
     /// Panic on the UI thread.
     Panic,
+    /// Gives the first row the edit in the file `VIDCOMP_SELFTEST_EDIT` names.
+    LoadEdit,
+    /// Moves the editor's playhead to this many milliseconds.
+    SeekMs(u32),
+    /// Logs where a widget is, in pixels of the window.
+    LogRect(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +200,8 @@ enum Step {
     /// Ctrl+C and Ctrl+V as the window reports them. The real clipboard isn't touched.
     Copy,
     Paste,
+    /// Ctrl+V with nothing on the clipboard: only letting go of the key arrives.
+    PasteNothing,
     Wheel(&'static str, f32),
     Do(Cmd),
     /// Primary button at a fraction of the widget's width (sliders).
@@ -487,6 +495,16 @@ fn push_button(
     });
 }
 
+fn let_go(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: CTRL,
+    }
+}
+
 impl SelfTest {
     /// The script named by `VIDCOMP_SELFTEST`, if any.
     pub fn from_env() -> Option<Self> {
@@ -510,6 +528,8 @@ impl SelfTest {
             "editor_real" => editor::editor_script(true),
             "editor_bars" => editor::bars_script(false),
             "editor_bars_real" => editor::bars_script(true),
+            "editor_drags_real" => editor::drags_script(),
+            "editor_compare_real" => editor::compare_script(),
             "gpulost" => fixes::gpu_lost_script(),
             "panic" => fixes::panic_script(),
             "update_close" => fixes::update_close_script(),
@@ -757,7 +777,11 @@ impl SelfTest {
                 Step::Mods(m) => raw.events.push(Event::ModifiersChanged(m)),
                 Step::Text(t) => raw.events.push(Event::Text(t.to_owned())),
                 Step::Copy => raw.events.push(Event::Copy),
-                Step::Paste => raw.events.push(Event::Paste("x".into())),
+                Step::Paste => {
+                    raw.events.push(Event::Paste("x".into()));
+                    raw.events.push(let_go(Key::V));
+                }
+                Step::PasteNothing => raw.events.push(let_go(Key::V)),
                 Step::DropFiles => {
                     let files = std::env::var("VIDCOMP_SELFTEST_FILES").unwrap_or_default();
                     for f in files.split(';').filter(|f| !f.is_empty()) {

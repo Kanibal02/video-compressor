@@ -390,6 +390,12 @@ impl Timeline {
         }
     }
 
+    /// The visible seconds, for the self-test.
+    #[cfg(feature = "selftest")]
+    pub fn shown(&self) -> [f64; 2] {
+        [self.view.start, self.view.start + self.view.span]
+    }
+
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
     }
@@ -913,10 +919,9 @@ impl Timeline {
             ) {
                 self.view = TimeView::all(duration);
             }
-            if beside(
-                ui.put(plus, small("+")),
-                "Zoom the timeline in (mouse wheel)",
-            ) {
+            let r = ui.put(plus, small("+"));
+            crate::probe_ui!(ui, r, "ed_timeline:+");
+            if beside(r, "Zoom the timeline in (mouse wheel)") {
                 self.view = self.view.zoomed(2.0, around, duration, min_span);
             }
         });

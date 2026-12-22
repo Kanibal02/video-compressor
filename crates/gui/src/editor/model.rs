@@ -308,6 +308,12 @@ impl Doc {
         }
     }
 
+    /// Whether an effect is in the middle of a fade at `t`, where it can't be split.
+    pub fn in_fade(&self, id: u32, t: f64) -> bool {
+        self.overlay(id)
+            .is_some_and(|o| o.span.contains(t) && fading(o, t))
+    }
+
     /// Cuts an effect in two at `t`; together they look as before. Returns the second half.
     pub fn split(&mut self, id: u32, t: f64, fps: f64) -> Option<u32> {
         let new_id = self.next_id();
@@ -315,6 +321,10 @@ impl Doc {
         let first = &mut self.edit.overlays[i];
         let least = frame(fps) * 0.5;
         if t < first.span.start + least || t > first.span.end - least {
+            return None;
+        }
+        // Neither half can start or end in the middle of a fade.
+        if fading(first, t) {
             return None;
         }
         let (x, y) = first.center_at(t);
@@ -337,12 +347,18 @@ impl Doc {
         Some(new_id)
     }
 
-    /// Puts a copied effect at the playhead, as long as it was if there is room.
-    pub fn paste(&mut self, copied: &Overlay, t: f64, info: &MediaInfo) -> u32 {
+    /// Puts an effect copied from a video of `size` at the playhead, as long as it was if
+    /// there is room.
+    pub fn paste(&mut self, copied: &Overlay, size: (u32, u32), t: f64, info: &MediaInfo) -> u32 {
         let id = self.next_id();
         let t = t.min(last_frame(info.fps, info.duration));
         let mut o = copied.clone();
         o.id = id;
+        // A circle stays one in a video of another shape.
+        let shape = |(w, h): (u32, u32)| f64::from(w.max(1)) / f64::from(h.max(1));
+        let w = o.w * shape(size) / shape((info.width, info.height));
+        let fit = 1.0 / w.max(1.0);
+        (o.w, o.h) = (w * fit, o.h * fit);
         let dt = t - o.span.start;
         o.span = Span::new(t, (o.span.end + dt).min(info.duration).max(t));
         o.keys.iter_mut().for_each(|k| k.t += dt);
@@ -389,6 +405,10 @@ impl Doc {
 
 /// Seconds a new zoom takes to zoom in, and out again at its end.
 pub const ZOOM_EASE: f64 = 0.5;
+
+fn fading(o: &Overlay, t: f64) -> bool {
+    t < o.span.start + o.fade_in - 1e-6 || t > o.span.end - o.fade_out + 1e-6
+}
 
 fn clear_zoom(e: &mut Edit) {
     e.zoom.clear();
@@ -1084,10 +1104,42 @@ mod tests {
                 );
             }
         }
-        let p = d.paste(&halves[1], 17.0, &info());
+        let p = d.paste(&halves[1], (1920, 1080), 17.0, &info());
         let o = d.overlay(p).unwrap();
         assert_eq!(o.span, Span::new(17.0, 20.0));
         assert_eq!(o.keys[0].t, 17.0);
+    }
+
+    #[test]
+    fn no_split_within_a_fade() {
+        let mut d = doc();
+        let id = d.add_overlay(blur(), 2.0, &info());
+        d.set_fades(Item::Overlay(id), (2.0, 3.0));
+        for t in [3.0, 18.0] {
+            assert!(d.in_fade(id, t));
+            assert_eq!(d.split(id, t, FPS), None);
+        }
+        // Right where a fade ends is fine, and outside there is nothing to split.
+        assert!(!d.in_fade(id, 4.0) && !d.in_fade(id, 1.0));
+        assert!(d.split(id, 4.0, FPS).is_some());
+    }
+
+    #[test]
+    fn a_circle_stays_one_in_a_video_of_another_shape() {
+        let mut d = doc();
+        let id = d.add_overlay(blur(), 2.0, &info());
+        let mut o = d.overlay(id).unwrap().clone();
+        // From an upright video, where it is 405 pixels wide and high.
+        (o.w, o.h) = (0.375, 0.2109375);
+        let p = d.paste(&o, (1080, 1920), 1.0, &info());
+        let o = d.overlay(p).unwrap();
+        assert!(
+            (o.w * 1920.0 - o.h * 1080.0).abs() < 1e-6,
+            "{} {}",
+            o.w,
+            o.h
+        );
+        assert!((o.h - 0.2109375).abs() < 1e-9);
     }
 
     #[test]
