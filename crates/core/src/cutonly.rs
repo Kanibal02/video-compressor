@@ -101,7 +101,8 @@ pub(crate) fn cut(
 
     // The mp4/mov demuxer seeks by presentation time. For others ffmpeg seeks 3/23 s
     // earlier when the video has B-frames, which would start a keyframe too early.
-    let early = if matches!(ext, "mkv" | "webm") && has_b_frames(&src)? {
+    let b_frames = has_b_frames(&src)?;
+    let early = if b_frames && matches!(ext, "mkv" | "webm") {
         3.0 / 23.0 + 0.001
     } else {
         0.0
@@ -115,17 +116,28 @@ pub(crate) fn cut(
         } else {
             0.0
         };
-        let from = if key > 0.0 { key + early } else { 0.0 };
+        // The copy's clock runs from here, `ahead` seconds after its first frame.
+        let ahead = if key > 0.0 { early } else { 0.0 };
+        let from = key + ahead;
         if from > 0.0 {
             add(&mut cmd, &["-ss", &fmt_fixed(from, 6)]);
         }
         add(&mut cmd, &["-i", &src]);
-        if seg.end < info.duration - 0.01 {
-            let len = (seg.end - LEAD - from).max(0.001);
-            add(&mut cmd, &["-t", &fmt_fixed(len, 6)]);
-        }
         add(&mut cmd, &["-map", "0:V:0", "-map", "0:a?", "-c", "copy"]);
-        add(&mut cmd, &["-avoid_negative_ts", "make_zero"]);
+        if seg.end < info.duration - 0.01 {
+            let len = fmt_fixed((seg.end - LEAD - from).max(0.001), 6);
+            add(&mut cmd, &["-t", &len]);
+            // -t goes by decoding time, which can be some frames behind the time shown, so
+            // that many too many are copied (5 on an AV1 recording). Without B-frames no
+            // frame needs a later one and they can go; with B-frames they have to stay.
+            if !b_frames {
+                let drop = format!("noise=drop='gte(pts*tb,{len})'");
+                add(&mut cmd, &["-bsf:v", &drop]);
+            }
+        }
+        // Sound from before the keyframe would overlap the end of the part before.
+        let drop = format!("noise=drop='lt(pts*tb,-{})'", fmt_fixed(ahead + LEAD, 6));
+        add(&mut cmd, &["-bsf:a", &drop]);
         let share = seg.len() / total * if joins { 0.5 } else { 1.0 };
         if joins {
             let name = format!("part{i}.{ext}");

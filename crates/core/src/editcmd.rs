@@ -425,6 +425,12 @@ fn ellipse_mask(w: u32, h: u32) -> Vec<u8> {
     out
 }
 
+/// Frames per second of the output.
+fn frame_rate(plan: &Plan, info: &MediaInfo) -> f64 {
+    let fps = if plan.fps > 0.0 { plan.fps } else { info.fps };
+    fps.max(1.0)
+}
+
 /// Splits the parts over at most [`MAX_INPUTS`] inputs: index ranges of `segs`.
 fn group_inputs(segs: &[Span]) -> Vec<std::ops::Range<usize>> {
     let mut gaps: Vec<(f64, usize)> = segs
@@ -575,6 +581,12 @@ pub(crate) fn build_edit_commands(
                 let _ = write!(video, "[{i}:v:0]");
             }
             video.push_str(&base);
+            if n > 1 {
+                // As many frames as fit the part's length, to the nearest: `fps` can add
+                // one at the end, which would push everything after the join back.
+                let end = (seg.len() - 0.5 / frame_rate(plan, info)).max(0.0);
+                let _ = write!(video, ",trim=end={}", fmt_fixed(end, 6));
+            }
             if edit.has_effects() {
                 frame.effects(&mut video, seg, &format!("s{k}"));
             }
