@@ -37,6 +37,7 @@ mod pystr_format;
 mod rate;
 mod rational;
 mod settings;
+mod textpic;
 mod tools;
 
 pub use calibration::Calibration;

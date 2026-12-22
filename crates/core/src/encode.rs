@@ -389,7 +389,7 @@ pub fn encode_edit(
         });
     }
 
-    let mut s = crate::apply_turbo(&editcmd::effective_settings(s, segs.len()));
+    let mut s = crate::apply_turbo(&editcmd::effective_settings(info, s, segs.len(), edit));
     let enc = s.encoder_spec();
     let tmp_out = part.path().to_string_lossy().into_owned();
     // Removed when dropped, on success and on every error path.
@@ -397,6 +397,11 @@ pub fn encode_edit(
     let mut gpu = use_gpu_decode(info, &s, enc);
     let mut gpu_fallback = false;
     let mut vulkan = build_edit;
+    let pics = if build_edit {
+        editcmd::draw_texts(info, plan, &s, &segs, edit, work.path())?
+    } else {
+        Vec::new()
+    };
     let target = plan.target_bytes.filter(|t| *t != 0);
     let model = SizeModel::new(plan, &s, enc);
     let mut vk = plan.video_kbps;
@@ -424,6 +429,7 @@ pub fn encode_edit(
                     &tmp_out,
                     &segs,
                     edit,
+                    &pics,
                     vk,
                     Some(gpu),
                     vulkan && !NO_VULKAN.load(Ordering::Relaxed),

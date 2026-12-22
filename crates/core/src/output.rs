@@ -37,7 +37,8 @@ fn sanitize(name: &str) -> String {
 /// added to `reserve`.
 ///
 /// A "Cut only" plan ([`Action::Cut`]) ignores the template: source name plus `_cut`, in
-/// the source's container where that can take it, else mkv.
+/// the source's container where that can take it, else mkv. One that keeps the quality
+/// ([`Plan::keep_quality`]) is called source name plus `_edit`.
 ///
 /// Two deliberate differences from Python: reservations count even with overwrite on
 /// (overwrite replaces files from before the run, it never lets two jobs of one run write
@@ -89,6 +90,8 @@ pub fn output_path_for(
     let name = if plan.action == Action::Cut {
         // The template is about target, size and codec, none of which a cut changes.
         format!("{stem}_cut")
+    } else if plan.keep_quality {
+        format!("{stem}_edit")
     } else {
         pystr_format::format(template, &tokens).unwrap_or_else(|_| format!("{stem}_{target}"))
     };

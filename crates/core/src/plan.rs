@@ -139,6 +139,9 @@ pub struct Plan {
     pub est_qp: Option<f64>,
     pub complexity: Option<f64>,
     pub notes: Vec<String>,
+    /// Encoded without a visible loss instead of for a size ([`Edit::is_keep_quality`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_quality: bool,
 }
 
 impl Plan {
@@ -165,6 +168,11 @@ impl Plan {
             Action::Skip => "skip - already small enough".into(),
             Action::Copy => "copy - already small enough".into(),
             Action::Cut => "cut only · no re-encode".into(),
+            Action::Encode if self.keep_quality => format!(
+                "keeps quality · {}p{} · no size target",
+                self.short_side(),
+                fmt_fps(self.fps)
+            ),
             Action::Encode => {
                 let mut s = format!("{}p{}", self.short_side(), fmt_fps(self.fps));
                 if let Some(vk) = self.video_kbps {
@@ -374,9 +382,15 @@ pub fn make_edit_plan(
         }
         return plan;
     }
-    let s = crate::editcmd::effective_settings(s, segs.len());
+    let s = crate::editcmd::effective_settings(info, s, segs.len(), edit);
     let trimmed = dur < info.duration - 0.01;
-    plan_for(info, &s, complexity, py_max(0.1, dur), trimmed, true)
+    let mut plan = plan_for(info, &s, complexity, py_max(0.1, dur), trimmed, true);
+    if edit.is_keep_quality() {
+        plan.keep_quality = true;
+        // Not the "CQ" of quality mode: the summary says it all.
+        plan.quality.clear();
+    }
+    plan
 }
 
 /// The planning itself: `dur` seconds of output, `trimmed` when that isn't the whole
@@ -759,5 +773,67 @@ mod tests {
         assert!(p.video_kbps.is_some_and(|v| v > 1000.0));
         assert_eq!(p.target_bytes, Some(10_000_000));
         assert!(!p.quality.is_empty());
+    }
+
+    #[test]
+    fn effects_at_full_quality_ignore_the_target() {
+        use crate::edit::{BlurShape, Overlay, OverlayKind, PosKey, Span};
+        let mut i = info(1920, 1080, "60/1");
+        i.audio = ["aac", "vorbis"]
+            .iter()
+            .zip(0..)
+            .map(|(codec, index)| AudioStream {
+                index,
+                codec: codec.to_string(),
+                channels: 2,
+                bitrate: Some(192_000),
+            })
+            .collect();
+        let mut edit = Edit {
+            lossless: true,
+            overlays: vec![Overlay {
+                id: 1,
+                kind: OverlayKind::Blur {
+                    shape: BlurShape::Rect,
+                    strength: 0.5,
+                    feather: 0.0,
+                },
+                span: Span::new(0.0, 60.0),
+                w: 0.1,
+                h: 0.1,
+                keys: vec![PosKey {
+                    t: 0.0,
+                    x: 0.5,
+                    y: 0.5,
+                }],
+                opacity: 1.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+            }],
+            ..Edit::default()
+        };
+        let mut s = Settings {
+            turbo: true,
+            max_height: 720,
+            max_fps: 30.0,
+            ..Settings::default()
+        };
+        let plan = make_edit_plan(&i, &s, None, Trim::NONE, &edit);
+        assert_eq!(plan.summary(), "keeps quality · 1080p60 · no size target");
+        assert_eq!((plan.target_bytes, plan.video_kbps), (None, None));
+        assert_eq!((plan.audio_streams, plan.quality.as_str()), (2, ""));
+        assert!(crate::output_path_for(&i, &plan, &s, None).ends_with("clip_edit.mp4"));
+        let audio = |i: &MediaInfo, s: &Settings, parts| {
+            let e = crate::editcmd::effective_settings(i, s, parts, &edit);
+            (e.audio_codec, e.audio_bitrate, e.turbo)
+        };
+        // mp4 can't hold Vorbis, and parts can't be joined without encoding.
+        assert_eq!(audio(&i, &s, 1), (AudioCodec::Aac, 256, false));
+        s.container = crate::Container::Mkv;
+        assert_eq!(audio(&i, &s, 1).0, AudioCodec::Copy);
+        assert_eq!(audio(&i, &s, 2).0, AudioCodec::Aac);
+        edit.lossless = false;
+        let plan = make_edit_plan(&i, &s, None, Trim::NONE, &edit);
+        assert!(plan.target_bytes.is_some() && !plan.keep_quality);
     }
 }

@@ -710,3 +710,119 @@ fn a_fade_continues_after_a_cut() {
         );
     }
 }
+
+/// A text with an outline, a shadow and a fade, a feathered blur and more blurs at once than
+/// one filter graph takes, over a cut and at full quality: every frame is there, and the
+/// picture is what the opacities say.
+#[test]
+fn styled_effects_at_full_quality() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let clip = tmp.path().join("grey.mp4");
+    let status = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=0x808080:s=640x360:r=30:d=4")
+        .args(["-f", "lavfi", "-i", "sine=duration=4"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "4"])
+        .args(["-c:a", "aac", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let info = probe(&clip).unwrap();
+    let s = Settings {
+        encoder: "libx264".into(),
+        target_size: 0.1,
+        speed: 1,
+        turbo: true,
+        ..Default::default()
+    };
+    let overlay = |id, kind, x| Overlay {
+        id,
+        kind,
+        span: Span::new(0.0, 4.0),
+        w: 0.2,
+        h: 0.2,
+        keys: vec![PosKey { t: 0.0, x, y: 0.5 }],
+        opacity: 1.0,
+        fade_in: 0.0,
+        fade_out: 0.0,
+    };
+    let mut text = overlay(
+        1,
+        OverlayKind::Text {
+            // Wide enough that its middle is all letter.
+            text: "\u{2014}".into(),
+            size: 0.8,
+            color: [255; 3],
+            bold: true,
+            background: true,
+            font: None,
+            outline: Some(TextOutline {
+                width: 0.05,
+                color: [0; 3],
+            }),
+            shadow: Some(TextShadow {
+                dx: 0.02,
+                dy: 0.02,
+                softness: 0.02,
+                color: [0; 3],
+                opacity: 1.0,
+            }),
+        },
+        0.5,
+    );
+    text.fade_in = 4.0;
+    let mut overlays = vec![text];
+    for i in 0..6 {
+        let kind = OverlayKind::Blur {
+            shape: BlurShape::Ellipse,
+            strength: 0.5,
+            feather: 0.5,
+        };
+        overlays.push(overlay(2 + i, kind, 0.1));
+    }
+    let edit = Edit {
+        cuts: vec![Span::new(1.0, 2.0)],
+        overlays,
+        lossless: true,
+        ..Default::default()
+    };
+    let plan = make_edit_plan(&info, &s, None, Trim::NONE, &edit);
+    assert!(plan.keep_quality && plan.target_bytes.is_none());
+    let out = tmp.path().join("styled.mp4").to_string_lossy().into_owned();
+    let calib = Calibration::new();
+    let r = encode_edit(
+        &info,
+        &plan,
+        &s,
+        &out,
+        Trim::NONE,
+        &edit,
+        &calib,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.attempts, 1);
+    let done = probe(Path::new(&r.output)).unwrap();
+    assert_eq!((done.width, done.height, done.audio.len()), (640, 360, 1));
+    let luma = Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i", &r.output])
+        .args(["-vf", "extractplanes=y", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let frames = luma.as_chunks::<{ 640 * 360 }>().0;
+    assert_eq!(frames.len(), 90);
+    // The brightest pixel is letter: white over grey as strong as the fade, although a box,
+    // a shadow and an outline, all black, are behind it.
+    for (frame, t) in [(15, 0.5), (29, 29.0 / 30.0), (30, 2.0), (60, 3.0)] {
+        let got = f64::from(*frames[frame].iter().max().unwrap());
+        let grey = 126.0;
+        let want = grey + (235.0 - grey) * t / 4.0;
+        assert!((got - want).abs() < 5.0, "frame {frame}: {got}, not {want}");
+    }
+}
