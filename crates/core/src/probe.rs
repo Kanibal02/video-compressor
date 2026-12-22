@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::edit::Span;
 use crate::encoders::hevc_nvenc_for_samples;
 use crate::error::{Error, Result};
 use crate::fmt::{fmt_dur, fmt_fps, fmt_size};
@@ -458,16 +459,63 @@ pub fn analyze_complexity(info: &MediaInfo, trim: Trim) -> Option<f64> {
             .collect()
     };
 
+    measure_points(info, &points)
+}
+
+/// Like [`analyze_complexity`] over the parts of an edited video that are kept.
+pub fn analyze_segments(info: &MediaInfo, segs: &[Span]) -> Option<f64> {
+    match segs {
+        [] => None,
+        [one] => analyze_complexity(info, Trim::new(Some(one.start), Some(one.end))),
+        _ => measure_points(info, &segment_points(segs)),
+    }
+}
+
+/// Sample positions and lengths spread over the kept parts: the first 6 s of a short
+/// result (from at most 6 parts), five 1 s samples of a longer one, as for whole files.
+fn segment_points(segs: &[Span]) -> Vec<(f64, f64)> {
+    let total: f64 = segs.iter().map(Span::len).sum();
+    if total < 15.0 {
+        let mut left = 6.0;
+        let mut points = Vec::new();
+        for seg in segs.iter().take(6) {
+            let len = seg.len().min(left);
+            if len > 0.0 {
+                points.push((seg.start, len));
+            }
+            left -= len;
+        }
+        return points;
+    }
+    (0..5)
+        .filter_map(|k| {
+            let mut pos = total * (0.08 + 0.84 * f64::from(k) / 4.0);
+            let seg = segs.iter().find(|s| {
+                let inside = pos < s.len();
+                if !inside {
+                    pos -= s.len();
+                }
+                inside
+            })?;
+            // A sample must not run into a removed part.
+            let len = seg.len().min(1.0);
+            Some((seg.start + pos.min(seg.len() - len), len))
+        })
+        .collect()
+}
+
+/// Bits/pixel/frame over samples at `points` (start, length).
+fn measure_points(info: &MediaInfo, points: &[(f64, f64)]) -> Option<f64> {
     let nvenc = hevc_nvenc_for_samples();
     let mut probe = ProbeEncoder::new(nvenc);
-    let mut results = run_samples(info, &points, &probe);
+    let mut results = run_samples(info, points, &probe);
     // NVENC refuses new sessions while other apps (or our own parallel encodes) hold them
     // all ("OpenEncodeSessionEx failed"). Python averaged whichever samples got a session,
     // so the value depended on GPU load and was None when none did; measure the whole set
     // on the CPU instead.
     if nvenc && results.iter().any(|r| matches!(r, Some(s) if !s.exited_ok)) {
         probe = ProbeEncoder::new(false);
-        results = run_samples(info, &points, &probe);
+        results = run_samples(info, points, &probe);
     }
     // Python lets any failing sample abort the whole probe.
     let mut frames: u64 = 0;

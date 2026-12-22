@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use vidcomp_core::{
     Action, CancelToken, Edit, EncodeResult, MediaInfo, Plan, Settings, Trim, fmt_dur, fmt_size,
-    make_plan,
+    make_edit_plan,
 };
 
 /// Identifies a job for the lifetime of a [`crate::Queue`]; never reused.
@@ -143,7 +143,7 @@ impl Job {
         }
         let Some(info) = &self.info else { return };
         let cx = if s.smart_probe { self.complexity } else { None };
-        self.plan = Some(Arc::new(make_plan(info, s, cx, self.trim)));
+        self.plan = Some(Arc::new(make_edit_plan(info, s, cx, self.trim, &self.edit)));
     }
 
     /// Whether [`refresh_plan`](Self::refresh_plan) would make a new plan for this job.
@@ -156,6 +156,11 @@ impl Job {
             JobStatus::Ready | JobStatus::Queued | JobStatus::Analysing
         );
         waiting || self.plan.is_none()
+    }
+
+    /// "Cut only" copies the streams, so how hard the content is to compress doesn't matter.
+    pub fn uses_complexity(&self) -> bool {
+        !self.edit.is_lossless()
     }
 
     /// Seconds this job contributes to the overall progress bar.
@@ -294,7 +299,8 @@ impl JobView {
         format!("{a}-{b}")
     }
 
-    /// Text of the result cell: size and speed, `skipped`, `... (copied)` or `error`.
+    /// Text of the result cell: size and speed, `skipped`, `... (copied)`, `... (cut)` or
+    /// `error`.
     pub fn result_label(&self) -> String {
         match (self.status, &self.result) {
             (JobStatus::Done, Some(r)) => {
@@ -302,6 +308,7 @@ impl JobView {
                 match self.plan.as_ref().map(|p| p.action) {
                     Some(Action::Skip) => "skipped".into(),
                     Some(Action::Copy) => format!("{size} (copied)"),
+                    Some(Action::Cut) => format!("{size} (cut)"),
                     _ => format!("{size} · {:.1}x", r.speed),
                 }
             }
