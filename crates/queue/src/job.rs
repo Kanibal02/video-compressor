@@ -158,9 +158,10 @@ impl Job {
         waiting || self.plan.is_none()
     }
 
-    /// "Cut only" copies the streams, so how hard the content is to compress doesn't matter.
+    /// How hard the content is to compress doesn't matter to a job that keeps the quality:
+    /// "Cut only" copies the streams, and with effects there is no size to aim for.
     pub fn uses_complexity(&self) -> bool {
-        !self.edit.is_lossless()
+        !self.edit.lossless
     }
 
     /// Seconds this job contributes to the overall progress bar.

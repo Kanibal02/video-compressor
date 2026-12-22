@@ -521,6 +521,15 @@ pub fn build_commands(
     )
 }
 
+/// NVENC's peak rate for a job that keeps the quality. Without one, HEVC stays below what
+/// the lowest level that fits the picture allows (33 Mbps for 4K60, where a phone's own
+/// recording had 61), whatever `-cq` asks for. Half a bit per pixel is far above what `-cq`
+/// uses, and the levels it leads to (5 to 5.2) are ones that everything with 4K plays.
+fn keep_quality_peak(plan: &Plan) -> String {
+    let rate = f64::from(plan.width) * f64::from(plan.height) * plan.fps * 0.48 / 1000.0;
+    format!("{}k", trunc_i64(rate.clamp(20_000.0, 150_000.0)))
+}
+
 /// Puts the command line(s) together from the input arguments, the video maps and filters
 /// (`video_1` for the first pass of a 2-pass encode, `video` otherwise) and the audio
 /// arguments. `s` has turbo already applied.
@@ -612,13 +621,18 @@ pub(crate) fn finish_commands(
         ]);
         return vec![p1, p2];
     }
+    let mut codec = video_codec_args(info, s, enc, vk, None, plan.duration);
+    if plan.keep_quality && enc.family == Family::Nvenc {
+        let peak = keep_quality_peak(plan);
+        push(&mut codec, &["-maxrate", &peak, "-bufsize", &peak]);
+    }
     vec![concat(&[
         &base,
         inp,
         video,
         amap,
         &color,
-        &video_codec_args(info, s, enc, vk, None, plan.duration),
+        &codec,
         acodec,
         &strs(meta),
         &strs(mux),
