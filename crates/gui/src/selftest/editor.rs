@@ -3,7 +3,8 @@
 //! `VIDCOMP_SELFTEST_FILES`, which must be 20 s long for the checked times to hold.
 //!
 //! IN and OUT, a cut with X, one with Shift+drag, undo and redo, blur, text, zoom, keyframes,
-//! playing, the question before discarding, and what "Done" stored.
+//! playing, the question before discarding, and what "Done" stored. `editor_real` then
+//! compresses it.
 
 use super::{CTRL, Cmd, Cond, NONE, Step, click, double_click, right_click, shot};
 use egui::{Key, Modifiers};
@@ -126,10 +127,10 @@ pub fn editor_script(real: bool) -> Vec<Step> {
     s.extend(playhead(8.0));
     s.extend(click("ed:+ Blur circle"));
     s.push(Step::ExpectEnabled("seg:Cut only", false));
-    s.extend(drag("ed_blur", [1.0, 1.0], [1.4, 1.4], NONE));
+    s.extend(drag("ed_blur", [1.0, 1.0], [1.15, 1.15], NONE));
     s.extend(click("ed_keyframes"));
     s.extend(playhead(15.0));
-    s.extend(drag("ed_blur", [0.5, 0.5], [-0.3, 0.2], NONE));
+    s.extend(drag("ed_video", [0.5, 0.5], [0.62, 0.42], NONE));
     s.extend(shot("ed_blur"));
     s.extend(click("ed:+ Text"));
     s.extend([
@@ -196,8 +197,18 @@ pub fn editor_script(real: bool) -> Vec<Step> {
         expect("editor.overlays", "2"),
     ]);
     s.extend(key(Key::Escape));
+    s.push(expect("view.editor", "false"));
+    if real {
+        s.extend(click("btn:Compress"));
+        s.extend([
+            Step::Until(Cond::Running, 10.0),
+            Step::Until(Cond::NotRunning, 120.0),
+            wait(0.5),
+            super::log("ed_compressed"),
+        ]);
+        s.extend(shot("ed_compressed"));
+    }
     s.extend([
-        expect("view.editor", "false"),
         Step::Do(Cmd::RequestClose),
         wait(5.0),
         Step::Do(Cmd::Fail("the window did not close".into())),

@@ -26,7 +26,7 @@ const ROW_HEIGHT: f32 = 32.0;
 /// The File column takes what is left, but never less than this.
 const FILE_MIN: f32 = 120.0;
 /// Preferred and minimum widths of the other columns (Source .. Result).
-const COL_PREF: [f32; 5] = [172.0, 210.0, 84.0, 140.0, 105.0];
+const COL_PREF: [f32; 5] = [172.0, 210.0, 104.0, 130.0, 105.0];
 const COL_MIN: [f32; 5] = [60.0, 80.0, 40.0, 90.0, 60.0];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -743,9 +743,9 @@ fn source_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
 /// other cells, in full in the tooltip.
 fn trim_cell(ui: &mut egui::Ui, j: &JobView, muted: Color32) {
     let text = j.trim_label();
-    if let Some(edit) = crate::editor::cell_label(j.info.as_ref(), j.trim, &j.edit) {
+    if let Some((edit, full)) = crate::editor::cell_label(j.info.as_ref(), j.trim, &j.edit) {
         let r = cell_label(ui, &edit, theme::ACCENT_TEXT);
-        let mut tip = vec![format!("Edited: {edit}")];
+        let mut tip = vec![format!("Edited: {full}")];
         if j.trim != Trim::NONE {
             tip.push(format!("Trim: {text}"));
         }

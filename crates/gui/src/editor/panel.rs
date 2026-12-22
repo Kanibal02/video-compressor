@@ -81,7 +81,8 @@ impl Editor {
         } else {
             "Copy the video as it is. Very fast, no quality loss."
         };
-        ui.scope(|ui| {
+        // In a row: the options follow the layout around them.
+        ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 7.0;
             let picked = segmented(
                 ui,
@@ -245,7 +246,7 @@ impl Editor {
     // ------------------------------------------------------------------ effects
 
     fn effects(&mut self, ui: &mut egui::Ui) {
-        let t = self.now();
+        let t = self.mark();
         let blur = |shape| OverlayKind::Blur {
             shape,
             strength: 0.5,
@@ -350,25 +351,27 @@ impl Editor {
         };
         match &mut o.kind {
             OverlayKind::Blur { shape, strength } => {
-                let picked = segmented(
-                    ui,
-                    Some(*shape),
-                    &[
-                        Segment {
-                            value: BlurShape::Rect,
-                            label: "Box",
-                            tooltip: "A blurred rectangle",
-                            enabled: true,
-                        },
-                        Segment {
-                            value: BlurShape::Ellipse,
-                            label: "Circle",
-                            tooltip: "A blurred circle or ellipse",
-                            enabled: true,
-                        },
-                    ],
-                );
-                if let Some(s) = picked {
+                let picked = ui.horizontal(|ui| {
+                    segmented(
+                        ui,
+                        Some(*shape),
+                        &[
+                            Segment {
+                                value: BlurShape::Rect,
+                                label: "Box",
+                                tooltip: "A blurred rectangle",
+                                enabled: true,
+                            },
+                            Segment {
+                                value: BlurShape::Ellipse,
+                                label: "Circle",
+                                tooltip: "A blurred circle or ellipse",
+                                enabled: true,
+                            },
+                        ],
+                    )
+                });
+                if let Some(s) = picked.inner {
                     *shape = s;
                 }
                 let r = slider(ui, "Strength", strength, 0.0..=1.0, |v| {
@@ -456,7 +459,7 @@ impl Editor {
         let Some(span) = self.doc.overlay(id).map(|o| o.span) else {
             return;
         };
-        let (now, min) = (self.now(), model::frame(self.fps));
+        let (now, min) = (self.mark(), model::frame(self.fps));
         let end_now = if now >= model::last_frame(self.fps, self.info.duration) - min * 0.5 {
             self.info.duration
         } else {
@@ -525,7 +528,7 @@ impl Editor {
         if !on {
             return;
         }
-        let t = self.now();
+        let t = self.mark();
         let (here, count) = match item {
             Item::Overlay(id) => self.doc.overlay(id).map_or((false, 0), |o| {
                 (model::key_at(&o.keys, t, self.fps).is_some(), o.keys.len())
@@ -594,7 +597,7 @@ impl Editor {
     /// Turning keyframes off keeps what is visible now; turning them on puts the first key at
     /// the playhead.
     pub(super) fn set_keyed(&mut self, item: Item, on: bool) {
-        let t = self.now();
+        let t = self.mark();
         match item {
             Item::Overlay(id) => {
                 if let Some(o) = self.doc.overlay_mut(id) {
@@ -605,6 +608,8 @@ impl Editor {
             Item::Zoom => self.doc.edit.zoom = vec![zoom_key_at(&self.doc.edit.zoom, t)],
         }
         if on {
+            // The key buttons appear below: keep them in view.
+            self.selection.changed = true;
             self.keyed.0.insert(item);
         } else {
             self.keyed.0.remove(&item);
@@ -628,7 +633,7 @@ impl Editor {
     }
 
     fn zoom(&mut self, ui: &mut egui::Ui) {
-        let t = self.now();
+        let t = self.mark();
         let mut k = zoom_key_at(&self.doc.edit.zoom, t);
         let r = slider(ui, "Zoom", &mut k.zoom, 1.0..=MAX_ZOOM, |v| {
             format!("{v:.1}x")

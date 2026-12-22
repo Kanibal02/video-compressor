@@ -423,8 +423,13 @@ pub fn overlay_name(o: &Overlay) -> String {
     }
 }
 
-/// The Trim cell of an edited job: "2 cuts", "3 parts · blur". `None` without an edit.
-pub fn cell_label(info: Option<&Arc<MediaInfo>>, trim: Trim, edit: &Edit) -> Option<String> {
+/// The Trim cell of an edited job, "2 cuts" or "3 parts · blur", and all of it for the
+/// tooltip (the cell has no room to name several effects). `None` without an edit.
+pub fn cell_label(
+    info: Option<&Arc<MediaInfo>>,
+    trim: Trim,
+    edit: &Edit,
+) -> Option<(String, String)> {
     if edit.is_empty() {
         return None;
     }
@@ -441,6 +446,7 @@ pub fn cell_label(info: Option<&Arc<MediaInfo>>, trim: Trim, edit: &Edit) -> Opt
     } else if trim != Trim::NONE {
         bits.push("trim".into());
     }
+    let cut_bits = bits.len();
     let blurred = |o: &Overlay| matches!(o.kind, OverlayKind::Blur { .. });
     if edit.overlays.iter().any(blurred) {
         bits.push("blur".into());
@@ -454,7 +460,12 @@ pub fn cell_label(info: Option<&Arc<MediaInfo>>, trim: Trim, edit: &Edit) -> Opt
     if bits.is_empty() {
         bits.push("cut only".into());
     }
-    Some(bits.join(" · "))
+    let full = bits.join(" · ");
+    if bits.len() - cut_bits > 1 {
+        bits.truncate(cut_bits);
+        bits.push("effects".into());
+    }
+    Some((bits.join(" · "), full))
 }
 
 // ---------------------------------------------------------------------- undo
@@ -738,7 +749,7 @@ mod tests {
     #[test]
     fn the_queue_cell_is_brief() {
         let i = Arc::new(info());
-        let label = |t, e: &Edit| cell_label(Some(&i), t, e);
+        let label = |t, e: &Edit| cell_label(Some(&i), t, e).map(|l| l.0);
         let mut d = doc();
         assert_eq!(label(Trim::NONE, &d.edit), None);
         d.edit.lossless = true;
@@ -749,6 +760,17 @@ mod tests {
         d.add_overlay(blur(), 0.0, &info());
         let t = Trim::new(Some(1.0), None);
         assert_eq!(label(t, &d.edit).unwrap(), "3 parts · blur");
+        let text = OverlayKind::Text {
+            text: "a".into(),
+            size: 0.1,
+            color: [0; 3],
+            bold: false,
+            background: false,
+        };
+        d.add_overlay(text, 0.0, &info());
+        let (short, full) = cell_label(Some(&i), t, &d.edit).unwrap();
+        assert_eq!(short, "3 parts · effects");
+        assert_eq!(full, "3 parts · blur · text");
         // A zoom of 1x is none.
         d.edit.zoom = vec![zoom_key_at(&[], 0.0)];
         assert!(d.stored_edit().zoom.is_empty());

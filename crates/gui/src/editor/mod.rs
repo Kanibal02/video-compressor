@@ -141,6 +141,8 @@ pub struct Editor {
     typing: bool,
     popup: bool,
     focus_text: bool,
+    /// Playback was interrupted by dragging on the timeline and goes on afterwards.
+    resume: bool,
     /// The parts playback was started with.
     playing_parts: Vec<Span>,
 }
@@ -163,6 +165,12 @@ impl Editor {
             Arc::new(move || c.request_repaint()),
         );
         player.seek(doc.start, Seek::Exact);
+        // Never a sound from a test run.
+        let muted = crate::platform::is_dry_run();
+        let volume = player.volume();
+        if muted {
+            player.set_volume(0.0);
+        }
         log::info!("editor: opened");
         Some(Self {
             id: job.id,
@@ -170,7 +178,7 @@ impl Editor {
             fps: if info.fps > 0.0 { info.fps } else { 30.0 },
             timeline: Timeline::new(info.duration),
             info,
-            volume: player.volume(),
+            volume,
             player,
             original: doc.clone(),
             history: History::new(doc.clone()),
@@ -179,18 +187,32 @@ impl Editor {
             keyed: Keyed::default(),
             pending: None,
             canvas: Canvas::default(),
-            muted: false,
+            muted,
             notice: None,
             confirm: None,
             typing: false,
             popup: false,
             focus_text: false,
+            resume: false,
             playing_parts: Vec::new(),
         })
     }
 
     fn now(&self) -> f64 {
         self.player.position()
+    }
+
+    /// The playhead for setting something there: while playing, the frame that is on screen
+    /// (the sound the position follows runs between frames).
+    fn mark(&self) -> f64 {
+        if self.player.is_playing() {
+            match self.player.frame() {
+                Some(f) => f.time,
+                None => model::to_frame(self.now(), self.fps),
+            }
+        } else {
+            self.now()
+        }
     }
 
     fn seek(&mut self, t: f64, how: Seek) {
@@ -235,7 +257,7 @@ impl Editor {
     }
 
     fn set_in(&mut self) {
-        let t = self.now();
+        let t = self.mark();
         let end = self.doc.end;
         self.doc.set_in(t, self.fps, self.info.duration);
         if self.doc.end != end {
@@ -244,7 +266,7 @@ impl Editor {
     }
 
     fn set_out(&mut self) {
-        let t = self.now();
+        let t = self.mark();
         let start = self.doc.start;
         self.doc.set_out(t, self.fps, self.info.duration);
         if self.doc.start != start {
@@ -254,7 +276,7 @@ impl Editor {
 
     /// Starts a cut at the playhead, or finishes the started one there.
     fn cut_here(&mut self) {
-        let t = self.now();
+        let t = self.mark();
         let Some(from) = self.pending.take() else {
             self.pending = Some(t);
             self.selection.select(None);
@@ -515,7 +537,7 @@ impl Editor {
                     .layout(Layout::left_to_right(Align::Center)),
             )
         };
-        let mut top_ui = row(ui, "editor top", top.shrink2(vec2(14.0, 0.0)));
+        let mut top_ui = row(ui, "editor top", top.shrink2(vec2(14.0, 7.0)));
         if let Some(o) = self.top_bar(&mut top_ui, &parts) {
             out = Some(o);
         }
@@ -552,11 +574,18 @@ impl Editor {
         );
         let seek = self.timeline.show(ui, area, &mut track);
         if let Some((t, how)) = seek {
-            // Dragging something is no time to run on; a click while playing just jumps.
+            // Every seek restarts playback, so it rests while something is dragged.
             if self.timeline.dragging() && self.player.is_playing() {
                 self.player.pause();
+                self.resume = true;
             }
             self.seek(t, how);
+        }
+        if self.resume && !self.timeline.dragging() {
+            self.resume = false;
+            if !self.player.is_playing() {
+                self.play_pause();
+            }
         }
 
         if self.player.is_playing() {

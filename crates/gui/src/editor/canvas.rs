@@ -5,6 +5,7 @@ use super::blur::blur;
 use super::model::{Doc, pan, resize_box, set_key, zoom_key_at};
 use super::{Item, Keyed, Selection};
 use crate::theme;
+use egui::emath::GuiRounding as _;
 use egui::{
     Align, Align2, Color32, ColorImage, CursorIcon, FontFamily, FontId, Mesh, Pos2, Rect, Sense,
     Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, epaint::Vertex, pos2, vec2,
@@ -29,7 +30,7 @@ pub struct Scene<'a> {
     pub keyed: &'a Keyed,
     pub info: &'a MediaInfo,
     pub fps: f64,
-    /// The playhead, and the frame to show with its own time.
+    /// The playhead: effects are shown as they are at this time.
     pub t: f64,
     pub playing: bool,
     pub frame: Option<Arc<Frame>>,
@@ -215,14 +216,11 @@ impl Canvas {
     /// Draws the picture in `room` and handles the mouse on it. Returns true when a drag
     /// began that changes something (playback has to pause).
     pub fn show(&mut self, ui: &mut egui::Ui, room: Rect, s: &mut Scene<'_>) -> bool {
-        let rect = fit(room, s.info.width, s.info.height);
         let ctx = ui.ctx().clone();
+        // On whole pixels: the two triangles of a picture round odd edges differently.
+        let rect = fit(room, s.info.width, s.info.height).round_to_pixels(ctx.pixels_per_point());
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        // During playback the shown frame's own time, so effects stick to the picture.
-        let t = match &s.frame {
-            Some(f) if s.playing => f.time,
-            _ => s.t,
-        };
+        let t = s.t;
         painter.rect_filled(rect, 0.0, Color32::BLACK);
         crate::probe!(&ctx, rect, "ed_video");
 
@@ -576,7 +574,11 @@ fn text_layout(
     } else {
         FontFamily::Proportional
     };
-    let shown = if text.trim().is_empty() { " " } else { text };
+    // The export drops empty lines at the end, too.
+    let shown = match text.trim_end() {
+        "" => " ",
+        t => t,
+    };
     let mut job = egui::text::LayoutJob::simple(
         shown.to_owned(),
         FontId::new(points, family),
