@@ -10,12 +10,13 @@
 //! folder, which is ffmpeg's working directory, and are named by plain relative names, so
 //! nothing the user typed or any path ever needs escaping.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use crate::command::{self, gpu_transpose, push, use_gpu_decode, video_filters};
 use crate::edit::{
     BlurShape, Edit, MAX_ZOOM, Overlay, OverlayKind, Span, ZoomKey, blur_radius, edited_duration,
-    view_at,
 };
 use crate::encoders::Family;
 use crate::plan::Plan;
@@ -36,10 +37,19 @@ const MAX_INPUTS: usize = 6;
 /// all); a longer one is read from a file.
 const MAX_INLINE_GRAPH: usize = 16_000;
 
+/// A moving zoom is drawn on the GPU from this many pixels on (100 frames of 4K): starting
+/// Vulkan takes about 2 s, after which it is some four times as fast (see `Frame::moving`).
+const MIN_GPU_ZOOM_PIXELS: f64 = 100.0 * 3840.0 * 2160.0;
+
+/// Most zooms drawn on the GPU in one command; each opens a Vulkan device of its own.
+const MAX_GPU_ZOOMS: usize = 4;
+
 /// Command lines and the files they expect in their working directory.
 pub(crate) struct EditCommands {
     pub cmds: Vec<Vec<String>>,
     pub files: Vec<(String, Vec<u8>)>,
+    /// Some filter needs Vulkan. Where that fails, build again without.
+    pub vulkan: bool,
 }
 
 /// The settings an edited job is planned and encoded with: joining parts can't copy audio.
@@ -104,6 +114,39 @@ fn span_enable(span: Span, start: f64) -> String {
     )
 }
 
+/// The fades of a span as an expression of the clock `var` (0 at source time `start`), 0 to
+/// 1; `None` when they do nothing during the next `len` seconds. Says nothing about times
+/// outside the span.
+fn fade_expr(
+    span: Span,
+    fade_in: f64,
+    fade_out: f64,
+    start: f64,
+    len: f64,
+    var: &str,
+) -> Option<String> {
+    let up = (fade_in > 0.0 && span.start + fade_in > start)
+        .then(|| format!("({var}-{})/{}", num(span.start - start), num(fade_in)));
+    let down = (fade_out > 0.0 && span.end - fade_out < start + len)
+        .then(|| format!("({}-{var})/{}", num(span.end - start), num(fade_out)));
+    match (up, down) {
+        (None, None) => None,
+        (Some(f), None) | (None, Some(f)) => Some(format!("clip({f},0,1)")),
+        (Some(a), Some(b)) => Some(format!("clip(min({a},{b}),0,1)")),
+    }
+}
+
+/// [`Overlay::opacity_at`] as an expression, for the times inside its span; `None` when it
+/// shows fully all through the part.
+fn opacity_expr(o: &Overlay, seg: Span, var: &str) -> Option<String> {
+    let opacity = o.opacity.clamp(0.0, 1.0);
+    match fade_expr(o.span, o.fade_in, o.fade_out, seg.start, seg.len(), var) {
+        Some(f) => Some(format!("{}*{f}", num(opacity))),
+        None if opacity < 1.0 => Some(num(opacity)),
+        None => None,
+    }
+}
+
 fn even(v: f64) -> u32 {
     ((v / 2.0).round().max(1.0) as u32).saturating_mul(2)
 }
@@ -121,20 +164,99 @@ struct Frame<'a> {
     rate: &'a str,
     /// What to multiply text colours with: an HDR picture's white is far above a page's.
     white: f64,
+    /// Frames per second of the output, the number `rate` stands for.
+    fps: f64,
+    /// Whether a moving zoom may use Vulkan, and how many do so far.
+    vulkan: bool,
+    gpu_zooms: Cell<usize>,
+    fonts: Fonts,
 }
 
-/// Largest zoom reached.
-fn max_zoom(zoom: &[ZoomKey]) -> f64 {
-    zoom.iter()
-        .map(|k| k.zoom)
-        .fold(1.0, f64::max)
-        .min(MAX_ZOOM)
+/// The font files the texts use, read once, and which overlay uses which.
+#[derive(Default)]
+struct Fonts {
+    files: Vec<(PathBuf, Vec<u8>)>,
+    /// Overlay index, index into `files`.
+    used: Vec<(usize, usize)>,
 }
 
-/// The size to work at before the zoom: the output's, times the largest zoom, up to the
+impl Fonts {
+    /// Reads them. A font that is gone or isn't a font file is replaced by Segoe UI; without
+    /// that too, ffmpeg picks its default font.
+    fn load(edit: &Edit) -> Self {
+        let mut fonts = Self::default();
+        for (i, o) in edit.overlays.iter().enumerate() {
+            let OverlayKind::Text { bold, font, .. } = &o.kind else {
+                continue;
+            };
+            let mut choices: Vec<PathBuf> = Vec::new();
+            if let Some(f) = font {
+                choices.extend(f.bold.clone().filter(|_| *bold));
+                choices.push(f.regular.clone());
+            }
+            choices.extend(segoe_ui(*bold));
+            for path in choices {
+                let known = fonts.files.iter().position(|f| f.0 == path);
+                let at = known.or_else(|| {
+                    let bytes = std::fs::read(&path).ok().filter(|b| is_font(b))?;
+                    fonts.files.push((path, bytes));
+                    Some(fonts.files.len() - 1)
+                });
+                if let Some(at) = at {
+                    fonts.used.push((i, at));
+                    break;
+                }
+            }
+        }
+        fonts
+    }
+
+    /// The name of an overlay's font file in the work folder. A plain one: the real path may
+    /// hold anything, and drawtext would need it escaped.
+    fn name(&self, overlay: usize) -> Option<String> {
+        let used = self.used.iter().find(|u| u.0 == overlay)?;
+        Some(format!("font{}", used.1))
+    }
+}
+
+/// Whether a file starts like TrueType, OpenType or a collection of them. ffmpeg fails the
+/// whole encode on anything it can't open as a font.
+fn is_font(bytes: &[u8]) -> bool {
+    [&b"\0\x01\0\0"[..], b"OTTO", b"ttcf", b"true"]
+        .iter()
+        .any(|m| bytes.starts_with(m))
+}
+
+/// A stretch of a part in which the zoom does one thing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum View {
+    /// Shows the same `(x, y, size)` all the time; size 1 = the whole frame.
+    Still((f64, f64, f64)),
+    Moving,
+}
+
+/// Largest zoom reached in the kept parts.
+fn max_zoom(edit: &Edit, segs: &[Span]) -> f64 {
+    let mut z = 1.0f64;
+    for seg in segs {
+        let on = match edit.zoom_span {
+            Some(s) => Span::new(s.start.max(seg.start), s.end.min(seg.end)),
+            None => *seg,
+        };
+        if on.is_empty() {
+            continue;
+        }
+        // Linear between keys, so largest at a key or an end. Eases only make it smaller.
+        let ends = [on.start, on.end].map(|t| 1.0 / crate::edit::view_at(&edit.zoom, t).2);
+        let keys = edit.zoom.iter().filter(|k| on.contains(k.t));
+        z = keys.map(|k| k.zoom).chain(ends).fold(z, f64::max);
+    }
+    z.min(MAX_ZOOM)
+}
+
+/// The size to work at before the zoom: the output's, times the largest zoom `z`, up to the
 /// source's, so zooming in shows the detail the source has.
-fn work_size(info: &MediaInfo, plan: &Plan, zoom: &[ZoomKey]) -> (u32, u32) {
-    let z = max_zoom(zoom);
+fn work_size(info: &MediaInfo, plan: &Plan, z: f64) -> (u32, u32) {
     let out = (plan.width, plan.height);
     if z <= 1.0 || out == (info.width, info.height) {
         return out;
@@ -160,10 +282,7 @@ impl Frame<'_> {
                 self.blur(chain, seg, o, shape, strength, &format!("{tag}b{i}"));
             }
         }
-        self.zoom(chain, seg);
-        if self.work != self.out {
-            let _ = write!(chain, ",scale={}:{}:flags=lanczos", self.out.0, self.out.1);
-        }
+        self.zoom(chain, seg, tag);
         let _ = write!(chain, ",format={}", self.fmt);
         for (i, o) in overlays.iter().filter(visible) {
             self.text(chain, seg, o, *i);
@@ -233,9 +352,15 @@ impl Frame<'_> {
         }
         let _ = write!(chain, "crop={bw}:{bh}:'{x}+{mx}':'{y}+{my}'");
         let gblur = format!("gblur=sigma={sigma}:steps=3:{on}");
+        // Less than fully visible: the result is mixed with the sharp box once more.
+        let opacity = opacity_expr(o, seg, "T");
+        let done = if opacity.is_some() { "r" } else { "p" };
+        if opacity.is_some() {
+            let _ = write!(chain, ",split=3[{tag}s][{tag}a][{tag}b];[{tag}b]null");
+        }
         match shape {
             BlurShape::Rect => {
-                let _ = write!(chain, ",{gblur}[{tag}p]");
+                let _ = write!(chain, ",{gblur}[{tag}{done}]");
             }
             BlurShape::Ellipse => {
                 // The mask is drawn once, over the part's first frame rather than a picture
@@ -246,11 +371,29 @@ impl Frame<'_> {
                     chain,
                     ",split=3[{tag}o][{tag}g][{tag}f];[{tag}g]{gblur}[{tag}q];\
                      [{tag}f]trim=end_frame=1,geq=lum='{luma}':cb='{chroma}':cr='{chroma}'[{tag}k];\
-                     [{tag}o][{tag}q][{tag}k]maskedmerge[{tag}p]",
+                     [{tag}o][{tag}q][{tag}k]maskedmerge[{tag}{done}]",
                     luma = ellipse_expr(bw, bh, max),
                     chroma = ellipse_expr(bw / 2, bh / 2, max),
                 );
             }
+        }
+        if let Some(expr) = opacity {
+            // The mask is one grey level over the whole box, worked out on a tiny picture and
+            // blown up, because `geq` is slow. Like the ellipse it is made from the video, and
+            // only once when it never changes.
+            let max = if self.ten { 1023 } else { 255 };
+            let once = if expr.contains('T') {
+                ""
+            } else {
+                "trim=end_frame=1,"
+            };
+            let _ = write!(
+                chain,
+                ";[{tag}a]{once}scale=16:16:flags=neighbor,\
+                 geq=lum='{max}*{expr}':cb='{max}*{expr}':cr='{max}*{expr}',\
+                 scale={bw}:{bh}:flags=neighbor[{tag}l];\
+                 [{tag}s][{tag}r][{tag}l]maskedmerge[{tag}p]"
+            );
         }
         let ofmt = if self.ten { "yuv420p10" } else { "yuv420" };
         let _ = write!(
@@ -259,36 +402,203 @@ impl Frame<'_> {
         );
     }
 
-    /// Shows [`view_at`] with `perspective`, the one filter that moves the picture by
-    /// fractions of a pixel (`zoompan` and `scale`+`crop` jump by whole ones, which shows
-    /// as a tremble in slow zooms). It only takes 8-bit frames.
-    fn zoom(&self, chain: &mut String, seg: Span) {
+    /// What the zoom does over a part, as ranges of its frames that follow each other. Most
+    /// of a zoomed video either shows the whole frame or stands still, which needs only
+    /// `crop` and `scale`; the filters that can move the picture smoothly are far slower.
+    fn views(&self, seg: Span) -> Vec<(u64, u64, View)> {
+        let total = ((seg.len() * self.fps).round() as u64).max(1);
         let zoom = &self.edit.zoom;
-        if max_zoom(zoom) <= 1.0 {
+        // The first frame at or after a source time, with the tolerance of `span_enable`.
+        let frame = |t: f64| ((t - seg.start - LEAD) * self.fps).ceil().max(0.0) as u64;
+        let mut edges: Vec<u64> = zoom.iter().map(|k| frame(k.t)).collect();
+        if let Some(s) = self.edit.zoom_span {
+            let eased = [
+                s.start,
+                s.start + self.edit.zoom_ease_in,
+                s.end - self.edit.zoom_ease_out,
+                s.end,
+            ];
+            edges.extend(eased.map(frame));
+        }
+        edges.retain(|e| *e > 0 && *e < total);
+        edges.extend([0, total]);
+        edges.sort_unstable();
+        edges.dedup();
+
+        let at = |f: u64| self.edit.view_at(seg.start + LEAD + f as f64 / self.fps);
+        let same = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-7;
+            // Where the whole frame shows, the centre doesn't matter.
+            near(a.0, b.0) && near(a.1, b.1) && near(a.2, b.2)
+        };
+        let mut out: Vec<(u64, u64, View)> = Vec::new();
+        for w in edges.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let v = at(a);
+            // Between two edges zoom and centre are at most quadratic, so three points tell.
+            let still = same(v, at((a + b) / 2)) && same(v, at(b - 1));
+            out.push((a, b, if still { View::Still(v) } else { View::Moving }));
+        }
+        let join = |list: Vec<(u64, u64, View)>| {
+            let mut out: Vec<(u64, u64, View)> = Vec::new();
+            for p in list {
+                match out.last_mut() {
+                    Some(q) if q.2 == p.2 => q.1 = p.1,
+                    _ => out.push(p),
+                }
+            }
+            out
+        };
+        let mut out = join(out);
+        // A short rest between two moves isn't worth taking the moves apart, all the less
+        // where each of them would start Vulkan.
+        let moving: u64 = out
+            .iter()
+            .filter(|p| p.2 == View::Moving)
+            .map(|p| p.1 - p.0)
+            .sum();
+        let rest = if self.wants_gpu(moving) { 4.0 } else { 0.5 };
+        for i in 1..out.len().saturating_sub(1) {
+            let short = (out[i].1 - out[i].0) as f64 <= rest * self.fps;
+            if short && out[i - 1].2 == View::Moving && out[i + 1].2 == View::Moving {
+                out[i].2 = View::Moving;
+            }
+        }
+        let out = join(out);
+        if out.len() > 12 {
+            return vec![(0, total, View::Moving)];
+        }
+        out
+    }
+
+    /// Whether a zoom that moves for `frames` frames is long enough to be drawn on the GPU.
+    fn wants_gpu(&self, frames: u64) -> bool {
+        let pixels = frames as f64 * f64::from(self.work.0) * f64::from(self.work.1);
+        self.vulkan && pixels >= MIN_GPU_ZOOM_PIXELS && self.gpu_zooms.get() < MAX_GPU_ZOOMS
+    }
+
+    /// Shows [`Edit::view_at`] and brings the picture to the output size.
+    fn zoom(&self, chain: &mut String, seg: Span, tag: &str) {
+        let views = self.views(seg);
+        let part = |chain: &mut String, (a, b, view): (u64, u64, View)| match view {
+            View::Still(v) if v.2 > 0.9999 => self.fit(chain),
+            View::Still(v) => self.still(chain, v),
+            View::Moving => {
+                let at = |f: u64| seg.start + f as f64 / self.fps;
+                self.moving(chain, Span::new(at(a), at(b)), b - a);
+            }
+        };
+        if let [one] = views.as_slice() {
+            part(chain, *one);
             return;
         }
-        let start = seg.start - LEAD;
+        let n = views.len();
+        let _ = write!(chain, ",split={n}");
+        for i in 0..n {
+            let _ = write!(chain, "[{tag}u{i}]");
+        }
+        for (i, v) in views.iter().enumerate() {
+            let _ = write!(chain, ";[{tag}u{i}]trim=start_frame={}", v.0);
+            if i + 1 < n {
+                let _ = write!(chain, ":end_frame={}", v.1);
+            }
+            chain.push_str(",setpts=PTS-STARTPTS");
+            part(chain, *v);
+            let _ = write!(chain, ",format={}[{tag}v{i}]", self.fmt);
+        }
+        chain.push(';');
+        for i in 0..n {
+            let _ = write!(chain, "[{tag}v{i}]");
+        }
+        // unsafe: the pieces have the same size, but their pixel shapes may be rounded
+        // differently.
+        let _ = write!(chain, "concat=n={n}:unsafe=1,fps={}", self.rate);
+    }
+
+    /// From the work size to the output's.
+    fn fit(&self, chain: &mut String) {
+        if self.work != self.out {
+            let _ = write!(chain, ",scale={}:{}:flags=lanczos", self.out.0, self.out.1);
+        }
+    }
+
+    /// A zoom that stands still: cuts a slightly larger box out, scales it and cuts the edges
+    /// off again, which is right to a fraction of an output pixel (see [`still_axis`]).
+    fn still(&self, chain: &mut String, (x, y, size): (f64, f64, f64)) {
+        let h = still_axis(x, size, self.work.0, self.out.0);
+        let v = still_axis(y, size, self.work.1, self.out.1);
+        // Enlarged with the kernel `perspective` has, so nothing changes where a move ends.
+        let flags = if size * f64::from(self.work.0) < f64::from(self.out.0) {
+            "bicubic:param0=0:param1=0.6"
+        } else {
+            "lanczos"
+        };
+        let _ = write!(
+            chain,
+            ",crop={}:{}:{}:{},scale={}:{}:flags={flags},crop={}:{}:{}:{}",
+            h.len,
+            v.len,
+            h.from,
+            v.from,
+            h.scaled,
+            v.scaled,
+            self.out.0,
+            self.out.1,
+            h.skip,
+            v.skip,
+        );
+        // `scale` made up for the box's rounded shape in the pixels' shape; undo that, but
+        // keep what going from the work size to the output's does.
+        let ratio = |a: u32, b: u32| f64::from(a) / f64::from(b);
+        let undo = ratio(h.scaled, h.len) / ratio(v.scaled, v.len)
+            * ratio(self.work.0, self.work.1)
+            / ratio(self.out.0, self.out.1);
+        let _ = write!(chain, ",setsar=sar='sar*{}':max=10000", fmt_fixed(undo, 9));
+    }
+
+    /// A zoom that moves during `sub` (`frames` frames). It takes a filter that moves the
+    /// picture by fractions of a pixel (`zoompan` and `scale`+`crop` jump by whole ones, which
+    /// shows as a tremble in slow zooms): `perspective`, which works on the CPU and mostly on
+    /// one core (about 45 ms per 4K frame), or for longer zooms `libplacebo` on the GPU
+    /// (about 10 ms). They agree to 55 dB PSNR.
+    fn moving(&self, chain: &mut String, sub: Span, frames: u64) {
+        if self.wants_gpu(frames) {
+            self.gpu_zooms.set(self.gpu_zooms.get() + 1);
+            let edge = |full: &str, pick: fn(&ZoomKey) -> f64| {
+                format!(
+                    "'st(0,1/clip({},1,{MAX_ZOOM}));{full}*clip({}-ld(0)/2,0,1-ld(0))'",
+                    self.zoom_expr(sub, "t"),
+                    self.zoom_keys(sub, "t", pick),
+                )
+            };
+            let size =
+                |full: &str| format!("'{full}/clip({},1,{MAX_ZOOM})'", self.zoom_expr(sub, "t"));
+            // Everything that would touch the colours is off.
+            let _ = write!(
+                chain,
+                ",libplacebo=w={}:h={}:crop_x={}:crop_y={}:crop_w={}:crop_h={}:format={}\
+                 :upscaler=catmull_rom:downscaler=lanczos:sigmoid=0:disable_linear=1\
+                 :peak_detect=0:dithering=none:apply_dolbyvision=0:apply_filmgrain=0",
+                self.out.0,
+                self.out.1,
+                edge("iw", |k| k.x),
+                edge("ih", |k| k.y),
+                size("iw"),
+                size("ih"),
+                self.fmt,
+            );
+            return;
+        }
         // `perspective` knows no time, only the frame number (from 1); the frames come at
-        // a constant rate from time 0.
+        // a constant rate from time 0. It only takes 8-bit frames.
         let clock = format!("((in-1)/({}))", self.rate);
-        let keyed = |pick: fn(&ZoomKey) -> f64, var: &str| {
-            let keys: Vec<(f64, f64)> = zoom.iter().map(|k| (k.t, pick(k))).collect();
-            keyed_expr(&keys, start, seg.len(), var)
-        };
-        let moves = {
-            let (a, b) = (view_at(zoom, seg.start), view_at(zoom, seg.end));
-            a != b || zoom.iter().any(|k| seg.contains(k.t))
-        };
-        if !moves && view_at(zoom, seg.start).2 >= 1.0 {
-            return;
-        }
-        let z = keyed(|k| k.zoom, &clock);
+        let z = self.zoom_expr(sub, &clock);
         // The last term undoes the filter's own offset, which moved the picture by zoom - 1
         // pixels up and left (measured on a test pattern).
         let edge = |full: &str, pick: fn(&ZoomKey) -> f64, far: bool| {
             format!(
                 "'st(0,1/clip({z},1,{MAX_ZOOM}));{full}*(clip({}-ld(0)/2,0,1-ld(0)){})-(1-ld(0))'",
-                keyed(pick, &clock),
+                self.zoom_keys(sub, &clock, pick),
                 if far { "+ld(0)" } else { "" }
             )
         };
@@ -297,10 +607,36 @@ impl Frame<'_> {
         let _ = write!(
             chain,
             ",format=yuv420p,perspective=x0={l}:y0={t}:x1={r}:y1={t}:x2={l}:y2={b}:x3={r}:y3={b}\
-             :interpolation=cubic:eval={}:enable='gt({},1.0001)'",
-            if moves { "frame" } else { "init" },
-            keyed(|k| k.zoom, "t"),
+             :interpolation=cubic:eval=frame:enable='gt({},1.0001)'",
+            self.zoom_expr(sub, "t"),
         );
+        self.fit(chain);
+    }
+
+    /// One value of the zoom's keys, with the clock `var` at 0 where `sub` starts.
+    fn zoom_keys(&self, sub: Span, var: &str, pick: fn(&ZoomKey) -> f64) -> String {
+        let keys: Vec<(f64, f64)> = self.edit.zoom.iter().map(|k| (k.t, pick(k))).collect();
+        keyed_expr(&keys, sub.start - LEAD, sub.len(), var)
+    }
+
+    /// The zoom factor of [`Edit::view_at`].
+    fn zoom_expr(&self, sub: Span, var: &str) -> String {
+        let z = self.zoom_keys(sub, var, |k| k.zoom);
+        let Some(span) = self.edit.zoom_span else {
+            return z;
+        };
+        let (ease_in, ease_out) = (self.edit.zoom_ease_in, self.edit.zoom_ease_out);
+        let mut e = format!("1+({z}-1)");
+        if span.start > sub.start {
+            let _ = write!(e, "*gte({var},{})", num(span.start - sub.start - LEAD));
+        }
+        if span.end < sub.end {
+            let _ = write!(e, "*lt({var},{})", num(span.end - sub.start - LEAD));
+        }
+        if let Some(f) = fade_expr(span, ease_in, ease_out, sub.start, sub.len(), var) {
+            let _ = write!(e, "*{f}");
+        }
+        e
     }
 
     fn text(&self, chain: &mut String, seg: Span, o: &Overlay, index: usize) {
@@ -308,9 +644,8 @@ impl Frame<'_> {
             text,
             size,
             color,
-            bold,
             background,
-            font: _, // not drawn yet
+            ..
         } = &o.kind
         else {
             return;
@@ -325,8 +660,8 @@ impl Frame<'_> {
         };
         let [r, g, b] = color.map(|c| (f64::from(c) * self.white).round() as u8);
         let _ = write!(chain, ",drawtext=");
-        if font_file(*bold).is_some() {
-            let _ = write!(chain, "fontfile={}:", font_name(*bold));
+        if let Some(font) = self.fonts.name(index) {
+            let _ = write!(chain, "fontfile={font}:");
         }
         let _ = write!(
             chain,
@@ -344,6 +679,10 @@ impl Frame<'_> {
                 (px * 0.25).round()
             );
         }
+        if let Some(alpha) = opacity_expr(o, seg, "t") {
+            // Fades the box too.
+            let _ = write!(chain, ":alpha='{alpha}'");
+        }
         let _ = write!(chain, ":{}", span_enable(o.span, seg.start));
     }
 
@@ -353,7 +692,7 @@ impl Frame<'_> {
         for (i, o) in self.edit.overlays.iter().enumerate() {
             match &o.kind {
                 OverlayKind::Blur { .. } => {}
-                OverlayKind::Text { text, bold, .. } => {
+                OverlayKind::Text { text, .. } => {
                     let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     // drawtext draws control characters as boxes.
                     let text: String = text
@@ -363,29 +702,71 @@ impl Frame<'_> {
                         .filter(|c| *c == '\n' || !c.is_control())
                         .collect();
                     files.push((text_name(i), text.into_bytes()));
-                    let font = font_name(*bold);
-                    if !files.iter().any(|f| f.0 == font)
-                        && let Some(bytes) = font_file(*bold).and_then(|p| std::fs::read(p).ok())
-                    {
-                        files.push((font.into(), bytes));
-                    }
                 }
             }
         }
+        let fonts = self.fonts.files.iter().enumerate();
+        files.extend(fonts.map(|(i, f)| (format!("font{i}"), f.1.clone())));
         files
     }
+}
+
+/// How [`Frame::still`] cuts and scales along one side of the picture, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StillAxis {
+    /// The box cut out of the frame.
+    from: u32,
+    len: u32,
+    /// What it is scaled to, and how much of that is cut off in front.
+    scaled: u32,
+    skip: u32,
+}
+
+/// Shows `size` of a side (from `pos`, fractions of its `full` pixels) as `out` pixels. All
+/// numbers have to be even for the chroma planes, so of the boxes a little larger than what
+/// is wanted this takes the one whose edges land closest.
+fn still_axis(pos: f64, size: f64, full: u32, out: u32) -> StillAxis {
+    let (a, len) = (pos * f64::from(full), size * f64::from(full));
+    let k = f64::from(out) / len.max(1.0);
+    let first = (a / 2.0 + 1e-6).floor() as u32;
+    let last = ((a + len) / 2.0 - 1e-6).ceil() as u32;
+    let mut best = (
+        f64::MAX,
+        StillAxis {
+            from: 0,
+            len: full,
+            scaled: out,
+            skip: 0,
+        },
+    );
+    for lo in (first.saturating_sub(12)..=first).rev().map(|v| v * 2) {
+        for hi in (last..=last + 12).map(|v| (v * 2).min(full)) {
+            let box_len = f64::from(hi.saturating_sub(lo).max(1));
+            let skip = ((a - f64::from(lo)) * k / 2.0).round().max(0.0) as u32 * 2;
+            let scaled = even(box_len * k).max(skip + out);
+            let real = f64::from(scaled) / box_len;
+            let off = |edge: f64, at: u32| ((edge - f64::from(lo)) * real - f64::from(at)).abs();
+            let err = off(a, skip).max(off(a + len, skip + out));
+            if err < best.0 - 0.01 {
+                let axis = StillAxis {
+                    from: lo,
+                    len: hi - lo,
+                    scaled,
+                    skip,
+                };
+                best = (err, axis);
+            }
+        }
+    }
+    best.1
 }
 
 fn text_name(index: usize) -> String {
     format!("text{index}.txt")
 }
 
-fn font_name(bold: bool) -> &'static str {
-    if bold { "bold.ttf" } else { "regular.ttf" }
-}
-
-/// Segoe UI in the Windows fonts folder; without it ffmpeg picks its default font.
-fn font_file(bold: bool) -> Option<std::path::PathBuf> {
+/// Segoe UI in the Windows fonts folder.
+fn segoe_ui(bold: bool) -> Option<PathBuf> {
     let windows = std::env::var_os("SystemRoot")?;
     let path = std::path::Path::new(&windows).join("Fonts").join(if bold {
         "segoeuib.ttf"
@@ -439,7 +820,7 @@ fn group_inputs(segs: &[Span]) -> Vec<std::ops::Range<usize>> {
 
 /// Builds the command line(s) for the kept parts `segs` (not empty) of `info` with the
 /// effects of `edit`. Like [`crate::build_commands`] otherwise; `s` must be the settings
-/// from [`effective_settings`].
+/// from [`effective_settings`]. `vulkan` allows filters that need it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_edit_commands(
     info: &MediaInfo,
@@ -450,6 +831,7 @@ pub(crate) fn build_edit_commands(
     edit: &Edit,
     video_kbps: Option<f64>,
     gpu_decode: Option<bool>,
+    vulkan: bool,
 ) -> EditCommands {
     let s = &command::apply_turbo(s);
     let enc = s.encoder_spec();
@@ -463,7 +845,7 @@ pub(crate) fn build_edit_commands(
         .unwrap_or(&info.fps_frac);
     let frame = Frame {
         edit,
-        work: work_size(info, plan, &edit.zoom),
+        work: work_size(info, plan, max_zoom(edit, segs)),
         out: (plan.width, plan.height),
         fmt: if ten { "yuv420p10le" } else { "yuv420p" },
         ten,
@@ -474,6 +856,10 @@ pub(crate) fn build_edit_commands(
             "arib-std-b67" => 0.75,
             _ => 1.0,
         },
+        fps: frame_rate(plan, info),
+        vulkan,
+        gpu_zooms: Cell::new(0),
+        fonts: Fonts::load(edit),
     };
 
     // ---- inputs
@@ -693,7 +1079,11 @@ pub(crate) fn build_edit_commands(
     let cmds = command::finish_commands(
         info, plan, s, video_kbps, gpu, &inp, &silent, &full, &amap, &acodec, out_path,
     );
-    EditCommands { cmds, files }
+    EditCommands {
+        cmds,
+        files,
+        vulkan: frame.gpu_zooms.get() > 0,
+    }
 }
 
 #[cfg(test)]
@@ -766,6 +1156,10 @@ mod tests {
             ten: false,
             rate: "60/1",
             white: 1.0,
+            fps: 60.0,
+            vulkan: true,
+            gpu_zooms: Cell::new(0),
+            fonts: Fonts::load(&edit),
         };
         let mut chain = String::new();
         frame.effects(&mut chain, Span::new(0.0, 5.0), "s0");

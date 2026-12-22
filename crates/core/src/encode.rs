@@ -396,6 +396,7 @@ pub fn encode_edit(
     let work = tempfile::Builder::new().prefix("vidcomp_").tempdir()?;
     let mut gpu = use_gpu_decode(info, &s, enc);
     let mut gpu_fallback = false;
+    let mut vulkan = build_edit;
     let target = plan.target_bytes.filter(|t| *t != 0);
     let model = SizeModel::new(plan, &s, enc);
     let mut vk = plan.video_kbps;
@@ -425,7 +426,9 @@ pub fn encode_edit(
                     edit,
                     vk,
                     Some(gpu),
+                    vulkan && !NO_VULKAN.load(Ordering::Relaxed),
                 );
+                vulkan = built.vulkan;
                 for (name, bytes) in &built.files {
                     std::fs::write(work.path().join(name), bytes)?;
                 }
@@ -447,6 +450,12 @@ pub fn encode_edit(
                 Err(Error::Encode(msg)) => msg,
                 Err(e) => return Err(e),
             };
+            // No usable Vulkan here (no driver, an ffmpeg without libplacebo): not again in
+            // this session either. The CPU draws the same, only slower.
+            if vulkan && (msg.contains("libplacebo") || msg.to_lowercase().contains("vulkan")) {
+                NO_VULKAN.store(true, Ordering::Relaxed);
+                continue;
+            }
             let failure = if enc.family == Family::Nvenc {
                 classify_nvenc_failure(&msg)
             } else {
@@ -472,6 +481,8 @@ pub fn encode_edit(
                 // Last resort for unrecognised errors, as before: older GPUs reject some
                 // features (e.g. temporal AQ on HEVC) with messages that vary by driver.
                 NvencFailure::Other if strip_nvenc_feature(&mut s) => {}
+                // The GPU's memory ran out, say, which not every message puts down to Vulkan.
+                NvencFailure::Unsupported | NvencFailure::Other if vulkan => vulkan = false,
                 NvencFailure::Unsupported | NvencFailure::Other => {
                     return Err(Error::Encode(msg));
                 }
@@ -524,6 +535,9 @@ fn part_trim(info: &MediaInfo, part: Span) -> Trim {
     };
     Trim::new(Some(start), Some(end))
 }
+
+/// Set once Vulkan turned out not to work.
+static NO_VULKAN: AtomicBool = AtomicBool::new(false);
 
 /// Waits between retries when no NVENC session could be opened (about 30 s in all).
 /// Sessions free up as other encodes finish; the GPU allows a fixed number at once
