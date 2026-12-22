@@ -23,11 +23,14 @@
 //!   [`fullpass`]).
 //! - `update`, `update_portable`: the update checker against a fake GitHub (see
 //!   [`updates`]; needs `VIDCOMP_UPDATE_TEST=installed` / `portable`).
+//! - `editor`, `editor_real`: the cut editor on a fake row, or on the first of
+//!   `VIDCOMP_SELFTEST_FILES` (see [`editor`]).
 //! - `fixes`, `gpulost`, `panic`, `update_close`: the review fixes (see [`fixes`]).
 //!
 //! The simulated file/folder dialogs never open a real one: they answer what the script
 //! queued with `Cmd::NextPick`.
 
+mod editor;
 pub mod fake;
 pub mod fake_github;
 mod fixes;
@@ -191,6 +194,10 @@ enum Step {
     Do(Cmd),
     /// Primary button at a fraction of the widget's width (sliders).
     ButtonAt(&'static str, f32, bool),
+    /// The same with modifier keys, at fractions of the width and height.
+    ButtonAtWith(&'static str, [f32; 2], Modifiers, bool),
+    /// Moves the pointer there (dragging, when a button is down).
+    MoveAt(&'static str, [f32; 2]),
     /// The widget is drawn (`true`) or not (hidden row).
     ExpectShown(&'static str, bool),
     /// The widget is enabled (`true`) or disabled.
@@ -319,11 +326,15 @@ fn main_script() -> Vec<Step> {
     s.extend(shot("trim_dialog"));
     s.extend(click("trim_ok"));
     s.extend([Wait(0.4), log("after_trim")]);
-    // Double-click on a trim cell opens the dialog too; Esc cancels it.
+    // Double-click on a trim cell opens the editor; Esc closes it.
     s.extend(double_click("trim1"));
-    s.push(log("trim_double_click"));
+    s.push(Do(Cmd::Expect("view.editor", "true", true)));
     s.extend(shot("trim_double_click"));
-    s.extend([KeyTap(Key::Escape, NONE), Wait(0.3), log("trim_escaped")]);
+    s.extend([
+        KeyTap(Key::Escape, NONE),
+        Wait(0.3),
+        Do(Cmd::Expect("view.editor", "false", true)),
+    ]);
     // a preset changes the target, replans (120 ms) and saves (800 ms)
     s.extend(click("preset25"));
     s.extend([Wait(1.3), log("after_preset")]);
@@ -491,6 +502,8 @@ impl SelfTest {
             "fullpass" => fullpass::fullpass_script(),
             "idle_output" => settings::idle_output_script(),
             "fixes" => fixes::fixes_script(),
+            "editor" => editor::editor_script(false),
+            "editor_real" => editor::editor_script(true),
             "gpulost" => fixes::gpu_lost_script(),
             "panic" => fixes::panic_script(),
             "update_close" => fixes::update_close_script(),
@@ -573,6 +586,7 @@ impl SelfTest {
                 | "keys"
                 | "fullpass"
                 | "fixes"
+                | "editor"
                 | "gpulost"
                 | "panic"
                 | "update_close"
@@ -610,7 +624,11 @@ impl SelfTest {
             // Bring the widget a pointer step aims at into view first (the settings panel
             // scrolls): wheel over its scroll area until its centre is visible.
             let aimed = match &step {
-                Step::Move(w) | Step::Button(w, ..) | Step::ButtonAt(w, ..) => probed(ctx, w),
+                Step::Move(w)
+                | Step::Button(w, ..)
+                | Step::ButtonAt(w, ..)
+                | Step::ButtonAtWith(w, ..)
+                | Step::MoveAt(w, ..) => probed(ctx, w),
                 _ => None,
             };
             if let Some(p) = aimed
@@ -645,6 +663,9 @@ impl SelfTest {
             self.last_aim = None;
             self.scrolls = 0;
             let at = |name: &str| probed(ctx, name).map(|r| r.rect.center());
+            let within = |name: &str, [fx, fy]: [f32; 2]| {
+                probed(ctx, name).map(|p| p.rect.min + p.rect.size() * Vec2::new(fx, fy))
+            };
             let mut missing = |name: &str| {
                 cmds.push(Cmd::Fail(format!("no widget '{name}' on screen")));
                 Pos2::new(1.0, 1.0)
@@ -678,6 +699,14 @@ impl SelfTest {
                         |p| Pos2::new(p.rect.left() + fx * p.rect.width(), p.rect.center().y),
                     );
                     push_button(raw, pos, PointerButton::Primary, NONE, pressed);
+                }
+                Step::ButtonAtWith(w, f, m, pressed) => {
+                    let pos = within(w, f).unwrap_or_else(|| missing(w));
+                    push_button(raw, pos, PointerButton::Primary, m, pressed);
+                }
+                Step::MoveAt(w, f) => {
+                    let pos = within(w, f).unwrap_or_else(|| missing(w));
+                    raw.events.push(Event::PointerMoved(pos));
                 }
                 Step::ExpectShown(w, want) => {
                     if probed(ctx, w).is_some() == want {

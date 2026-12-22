@@ -66,6 +66,9 @@ const UI_FONTS: [&str; 3] = ["segoeui.ttf", "tahoma.ttf", "arial.ttf"];
 /// doesn't wait for the system font scan.
 const SYMBOL_FONTS: [&str; 1] = ["seguisym.ttf"];
 const MONO_FONTS: [&str; 2] = ["consola.ttf", "cour.ttf"];
+/// The family of bold text put on a video in the editor (the UI itself doesn't use it).
+pub const BOLD: &str = "bold";
+const BOLD_FONTS: [&str; 3] = ["segoeuib.ttf", "tahomabd.ttf", "arialbd.ttf"];
 
 fn fonts_dir() -> std::path::PathBuf {
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
@@ -115,8 +118,24 @@ pub fn install_fonts(ctx: &egui::Context) -> bool {
                 .insert(0, name);
         }
     }
+    add_bold(&mut defs);
     ctx.set_fonts(defs);
     true
+}
+
+/// The bold family: egui panics on a family that isn't there, so without the font it falls
+/// back to the normal one.
+fn add_bold(defs: &mut FontDefinitions) {
+    let mut names = Vec::new();
+    if let Some((name, bytes)) = load_first(&BOLD_FONTS) {
+        defs.font_data
+            .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        names.push(name);
+    }
+    if let Some(normal) = defs.families.get(&FontFamily::Proportional) {
+        names.extend(normal.iter().cloned());
+    }
+    defs.families.insert(FontFamily::Name(BOLD.into()), names);
 }
 
 pub fn apply(ctx: &egui::Context) {

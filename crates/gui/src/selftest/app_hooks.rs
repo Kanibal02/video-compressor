@@ -141,7 +141,27 @@ impl App {
         if key.starts_with("update.") {
             return self.updates.test_value(key, self.running);
         }
+        if let Some(k) = key.strip_prefix("editor.") {
+            return self
+                .editor
+                .as_ref()
+                .map_or(Value::Null, |e| e.test_value(k));
+        }
+        // What the editor stored in the first row: `edit:/cuts/0/start`, `trim:/0`.
+        if let Some(j) = self.rows.first() {
+            let stored = if let Some(p) = key.strip_prefix("edit:") {
+                serde_json::to_value(&*j.edit).ok().map(|v| (v, p))
+            } else if let Some(p) = key.strip_prefix("trim:") {
+                serde_json::to_value(j.trim).ok().map(|v| (v, p))
+            } else {
+                None
+            };
+            if let Some((v, p)) = stored {
+                return v.pointer(p).cloned().unwrap_or(Value::Null);
+            }
+        }
         match key {
+            "view.editor" => self.editor.is_some().into(),
             "view.rows" => self.rows.len().into(),
             "view.selected" => self.queue_view.selected().len().into(),
             "view.status" => self.status.clone().into(),

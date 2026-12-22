@@ -1,0 +1,234 @@
+//! Self-test scripts for the cut editor: `editor` works on a fake row (20 s; its file doesn't
+//! exist, so the picture may be missing), `editor_real` on the first file of
+//! `VIDCOMP_SELFTEST_FILES`, which must be 20 s long for the checked times to hold.
+//!
+//! IN and OUT, a cut with X, one with Shift+drag, undo and redo, blur, text, zoom, keyframes,
+//! playing, the question before discarding, and what "Done" stored. `editor_real` then
+//! compresses it.
+
+use super::{CTRL, Cmd, Cond, NONE, Step, click, double_click, right_click, shot};
+use egui::{Key, Modifiers};
+
+fn wait(s: f32) -> Step {
+    Step::Wait(s)
+}
+
+fn expect(key: &'static str, json: &'static str) -> Step {
+    Step::Do(Cmd::Expect(key, json, true))
+}
+
+fn key(k: Key) -> Vec<Step> {
+    vec![Step::KeyTap(k, NONE), wait(0.2)]
+}
+
+/// Presses at `from`, moves in three steps and releases at `to` (fractions of the widget).
+fn drag(w: &'static str, from: [f32; 2], to: [f32; 2], m: Modifiers) -> Vec<Step> {
+    let mid = |f: f32| {
+        [
+            from[0] + (to[0] - from[0]) * f,
+            from[1] + (to[1] - from[1]) * f,
+        ]
+    };
+    vec![
+        Step::MoveAt(w, from),
+        wait(0.05),
+        Step::ButtonAtWith(w, from, m, true),
+        wait(0.05),
+        Step::MoveAt(w, mid(0.4)),
+        wait(0.05),
+        Step::MoveAt(w, mid(0.8)),
+        wait(0.05),
+        Step::MoveAt(w, to),
+        wait(0.05),
+        Step::ButtonAtWith(w, to, m, false),
+        wait(0.05),
+        Step::Mods(NONE),
+        wait(0.25),
+    ]
+}
+
+/// Clicks the strip at this time of the 20 s.
+fn playhead(t: f32) -> Vec<Step> {
+    let at = [t / 20.0, 0.4];
+    drag("ed_strip", at, at, NONE)
+}
+
+/// Types into a time field.
+fn type_time(field: &'static str, text: &'static str) -> Vec<Step> {
+    let mut s = click(field);
+    s.extend([Step::KeyTap(Key::A, CTRL), wait(0.1), Step::Text(text)]);
+    s.extend(key(Key::Enter));
+    s
+}
+
+pub fn editor_script(real: bool) -> Vec<Step> {
+    let mut s = vec![wait(1.0)];
+    if real {
+        s.extend([
+            Step::Do(Cmd::AddFiles),
+            Step::Until(Cond::AllReady, 60.0),
+            wait(0.5),
+        ]);
+    } else {
+        s.extend([Step::Do(Cmd::LoadFake(12)), wait(1.0)]);
+    }
+    s.extend(double_click("row0"));
+    s.extend([wait(1.5), expect("view.editor", "true")]);
+    if real {
+        s.push(expect("editor.preview", "true"));
+    }
+    s.extend(shot("ed_open"));
+    // The volume the player was given (test runs never open the sound device).
+    s.push(expect("editor.volume", "0.5"));
+    s.extend(click("ed:Sound"));
+    s.push(expect("editor.volume", "0.0"));
+    s.extend(click("ed:Muted"));
+    s.push(expect("editor.volume", "0.5"));
+    s.extend([
+        Step::ButtonAt("ed_volume", 0.0, true),
+        wait(0.1),
+        Step::ButtonAt("ed_volume", 0.0, false),
+        wait(0.1),
+        expect("editor.volume", "0.0"),
+        expect("ui.preview_volume", "0.0"),
+        expect("ui.preview_muted", "false"),
+    ]);
+
+    // The queue's keys are off: Ctrl+A and Delete must not touch the rows.
+    s.extend([Step::KeyTap(Key::A, CTRL), wait(0.1)]);
+    s.extend(key(Key::Delete));
+
+    // IN and OUT, then 3-7 s with the keys, and 10-13 s by Shift+drag.
+    s.extend(type_time("ed_field:in", "1"));
+    s.extend(key(Key::I));
+    s.extend(type_time("ed_field:out", "0:18"));
+    s.extend(playhead(3.0));
+    s.extend(key(Key::X));
+    s.extend([expect("editor.pending", "true")]);
+    s.extend(playhead(5.5));
+    s.extend(shot("ed_pending"));
+    s.extend(playhead(7.0));
+    s.extend(key(Key::X));
+    s.extend([
+        expect("editor.pending", "false"),
+        expect("editor.cuts", "1"),
+    ]);
+    s.extend(type_time("ed_field:cut start", "3"));
+    s.extend(type_time("ed_field:cut end", "7"));
+    s.extend(drag("ed_strip", [0.5, 0.4], [0.65, 0.4], Modifiers::SHIFT));
+    s.push(expect("editor.cuts", "2"));
+    s.extend(type_time("ed_field:cut start", "10"));
+    s.extend(type_time("ed_field:cut end", "13"));
+    s.push(expect("editor.summary", "\"10.0 s of 20.0 s · 3 parts\""));
+    s.extend(shot("ed_cuts"));
+
+    // Delete restores the selected cut, undo takes that back.
+    s.extend(key(Key::Delete));
+    s.push(expect("editor.cuts", "1"));
+    s.extend([Step::KeyTap(Key::Z, CTRL), wait(0.2)]);
+    s.push(expect("editor.cuts", "2"));
+    s.extend([Step::KeyTap(Key::Y, CTRL), wait(0.2)]);
+    s.push(expect("editor.cuts", "1"));
+    s.extend(click("ed:Undo"));
+    s.push(expect("editor.cuts", "2"));
+
+    // Cut only, and where its parts really start.
+    s.extend(click("seg:Cut only"));
+    s.extend([wait(if real { 2.0 } else { 0.2 })]);
+    s.extend(shot("ed_cut_only"));
+    s.extend(click("seg:Cut + compress"));
+
+    // Effects at 8 s: a blur moved with keyframes, a text.
+    s.extend(playhead(8.0));
+    s.extend(click("ed:+ Blur circle"));
+    s.push(Step::ExpectEnabled("seg:Cut only", false));
+    s.extend(drag("ed_blur", [1.0, 1.0], [1.15, 1.15], NONE));
+    s.extend(click("ed_keyframes"));
+    s.extend(playhead(15.0));
+    s.extend(drag("ed_video", [0.5, 0.5], [0.62, 0.42], NONE));
+    s.extend(shot("ed_blur"));
+    s.extend(click("ed:+ Text"));
+    s.extend([
+        wait(0.2),
+        Step::Text("Hello there"),
+        wait(0.2),
+        expect("editor.overlays", "2"),
+    ]);
+    s.extend(drag("ed_video", [0.5, 0.5], [0.5, 0.85], NONE));
+    s.extend(shot("ed_text"));
+
+    // Zoom, and panning it.
+    s.extend(click("ed:+ Zoom"));
+    s.extend(drag("ed_video", [0.5, 0.4], [0.6, 0.5], NONE));
+    s.extend(shot("ed_zoom"));
+
+    // Playing stops by itself or with Space.
+    s.extend(playhead(14.0));
+    s.extend(key(Key::Space));
+    s.push(wait(1.0));
+    s.extend(shot("ed_playing"));
+    s.extend(key(Key::Space));
+    s.push(expect("editor.playing", "false"));
+
+    // Esc asks before throwing the changes away; "No" goes on.
+    s.extend(key(Key::Escape));
+    s.push(expect("editor.question", "true"));
+    s.extend(shot("ed_question"));
+    s.extend(click("dialog:No"));
+    s.extend([
+        expect("editor.question", "false"),
+        expect("view.editor", "true"),
+    ]);
+
+    s.extend(click("ed:Done"));
+    s.extend([
+        wait(0.5),
+        expect("view.editor", "false"),
+        expect("view.rows", if real { "1" } else { "12" }),
+        expect("trim:/0", "1.0"),
+        expect("trim:/1", "18.0"),
+        expect("edit:/cuts/0/start", "3.0"),
+        expect("edit:/cuts/0/end", "7.0"),
+        expect("edit:/cuts/1/start", "10.0"),
+        expect("edit:/cuts/1/end", "13.0"),
+        expect("edit:/cuts/2", "null"),
+        expect("edit:/overlays/0/type", "\"blur\""),
+        expect("edit:/overlays/0/shape", "\"ellipse\""),
+        Step::Do(Cmd::Expect("edit:/overlays/0/keys/1", "null", false)),
+        expect("edit:/overlays/0/keys/2", "null"),
+        expect("edit:/overlays/1/type", "\"text\""),
+        expect("edit:/overlays/1/text", "\"Hello there\""),
+        expect("edit:/overlays/1/keys/1", "null"),
+        expect("edit:/zoom/0/zoom", "2.0"),
+        expect("edit:/lossless", "false"),
+    ]);
+    s.extend(shot("ed_queue"));
+    // Opening it again from the menu and leaving without a change asks nothing.
+    s.extend(right_click("row0"));
+    s.extend(click("menu:Cut / edit..."));
+    s.extend([
+        wait(0.5),
+        expect("editor.cuts", "2"),
+        expect("editor.overlays", "2"),
+        // Remembered from before.
+        expect("editor.volume", "0.0"),
+    ]);
+    s.extend(key(Key::Escape));
+    s.push(expect("view.editor", "false"));
+    if real {
+        s.extend(click("btn:Compress"));
+        s.extend([
+            Step::Until(Cond::Running, 10.0),
+            Step::Until(Cond::NotRunning, 120.0),
+            wait(0.5),
+            super::log("ed_compressed"),
+        ]);
+        s.extend(shot("ed_compressed"));
+    }
+    s.extend([
+        Step::Do(Cmd::RequestClose),
+        wait(5.0),
+        Step::Do(Cmd::Fail("the window did not close".into())),
+    ]);
+    s
+}

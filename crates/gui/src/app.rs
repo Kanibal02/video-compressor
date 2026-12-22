@@ -5,6 +5,7 @@
 
 use crate::backend::{self, Backend, Started, Worker};
 use crate::bottom_bar::{self, BottomAction, BottomBar};
+use crate::editor::{Editor, Outcome};
 use crate::host::{self, HostFrame, Renderer, UiApp};
 use crate::persist::{Saver, UiState, WindowState, keys};
 use crate::platform;
@@ -96,6 +97,8 @@ pub struct App {
     encoders: Option<Vec<&'static EncoderSpec>>,
     queue_view: QueueView,
     settings_view: SettingsView,
+    /// The cut editor, over everything else while open.
+    editor: Option<Editor>,
     updates: Updates,
     replan_at: Option<Instant>,
     save_at: Option<Instant>,
@@ -234,6 +237,7 @@ impl App {
             encoders: None,
             queue_view: QueueView::default(),
             settings_view,
+            editor: None,
             updates,
             replan_at: None,
             save_at: None,
@@ -632,6 +636,17 @@ impl App {
             }
             QueueAction::Reveal(p) => platform::reveal(&p),
             QueueAction::Open(p) => platform::open(&p),
+            QueueAction::Edit(id) => {
+                let (volume, muted) = (
+                    self.ui_state.preview_volume(),
+                    self.ui_state.preview_muted(),
+                );
+                self.editor = self
+                    .rows
+                    .iter()
+                    .find(|j| j.id == id)
+                    .and_then(|j| Editor::open(&self.ctx, j, volume, muted));
+            }
         }
     }
 
@@ -750,7 +765,8 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, frame: &HostFrame<'_>) {
-        if self.modal_open() {
+        // The editor has its own keys.
+        if self.modal_open() || self.editor.is_some() {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
@@ -924,21 +940,45 @@ impl App {
             }
         }
     }
-}
 
-impl UiApp for App {
-    fn logic(&mut self, ctx: &egui::Context, frame: &HostFrame<'_>) {
-        self.poll(frame);
-        self.update_requests();
-        self.close_request(ctx, frame);
-        self.run_timers(ctx);
+    // ------------------------------------------------------------------ views
+
+    fn show_editor(&mut self, ui: &mut egui::Ui) {
+        let blocked = self.modal_open();
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let before = editor.sound();
+        let outcome = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG))
+            .show(ui, |ui| editor.show(ui, blocked))
+            .inner;
+        let (volume, muted) = editor.sound();
+        if before != (volume, muted) {
+            self.ui_state.set_preview_sound(volume, muted);
+            self.ui_changed();
+        }
+        match outcome {
+            None => return,
+            Some(Outcome::Close) => {}
+            Some(Outcome::Store(id, trim, edit)) => {
+                if !self.backend.set_edit(id, trim, edit) {
+                    // The editor stays open: what was done in it isn't lost.
+                    self.dialogs.push(Dialog::Message(MessageDialog::warning(
+                        APP_NAME,
+                        "The changes can't be stored now: the file is being compressed, or it \
+                         is no longer in the queue.",
+                    )));
+                    return;
+                }
+            }
+        }
+        self.editor = None;
+        self.ctx.request_repaint();
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &HostFrame<'_>) {
-        let ctx = ui.ctx().clone();
-        self.shortcuts(&ctx, frame);
-        self.drops(&ctx);
-
+    /// The normal view: the queue, the settings beside it and the bar below.
+    fn show_queue(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame: &HostFrame<'_>) {
         // The bottom bar's space is reserved first (panels claim space in the order they are
         // added), but its widgets are added last, so Tab goes toolbar, table, settings, then
         // the bar, the order they read in. Its height comes from the previous pass.
@@ -1037,6 +1077,26 @@ impl UiApp for App {
         }
         if let Some(a) = bottom.inner {
             self.apply_bottom_action(a);
+        }
+    }
+}
+
+impl UiApp for App {
+    fn logic(&mut self, ctx: &egui::Context, frame: &HostFrame<'_>) {
+        self.poll(frame);
+        self.update_requests();
+        self.close_request(ctx, frame);
+        self.run_timers(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &HostFrame<'_>) {
+        let ctx = ui.ctx().clone();
+        self.shortcuts(&ctx, frame);
+        self.drops(&ctx);
+        if self.editor.is_some() {
+            self.show_editor(ui);
+        } else {
+            self.show_queue(ui, &ctx, frame);
         }
 
         self.dialogs(&ctx);
